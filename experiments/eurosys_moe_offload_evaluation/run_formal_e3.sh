@@ -363,7 +363,19 @@ if [[ "${RUN_CUSTOM}" == 1 ]]; then
   if [[ -r "${STATS_PATH}" ]]; then
     cp "${STATS_PATH}" "${RUN_ROOT}/provenance/latency_stats.custom_after.txt"
   fi
-  restore_stock
+  # A successful module reload can briefly make nvidia-smi unavailable while
+  # the driver finishes reinitializing.  Retry the post-reload clean-state
+  # check instead of abandoning the next independent cell after its result was
+  # already committed.
+  stock_restored=0
+  for _ in $(seq 1 5); do
+    if restore_stock; then
+      stock_restored=1
+      break
+    fi
+    sleep 2
+  done
+  (( stock_restored == 1 )) || die "could not restore stock UVM after custom E3 cell"
   CUSTOM_LOADED=0
   module_snapshot "${RUN_ROOT}/provenance/module.stock_for_kt.json" "${STOCK_UVM}"
   restart_exporters

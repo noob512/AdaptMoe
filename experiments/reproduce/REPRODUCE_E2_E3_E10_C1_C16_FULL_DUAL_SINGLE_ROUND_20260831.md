@@ -1,6 +1,6 @@
 # 复现 E2、E3、E10 C1/C16 全覆盖双页表单轮实验
 
-原协议日期：2026-08-31；最新证据核验：2026-09-02（Asia/Shanghai）
+原协议日期：2026-08-31；最新证据核验：2026-09-03（Asia/Shanghai）
 
 ## 0. 当前权威证据
 
@@ -21,6 +21,15 @@ E2最新ours为C1 4/4和C16 4/4运行通过；Long/C1的`grouped_token_events=0`
 E3最新D/ours为B1/B16共10/10成功；完整表见本文末尾及统一结果汇总。E10最新机制已改为
 scheduler-quiescent、KV和专家Plan Class同步相邻约2 GiB切档；其推荐命令和结果以
 `REPRODUCE_E10_CURRENT_TIER_DUAL_VIEW_FULL_RUN.md`为准。
+
+相同E3十坐标、启用原生Decode CUDA Graph的KTransformers基线已于2026-09-02完成，
+独立复现入口为`REPRODUCE_E3_KTRANSFORMERS_C1_C16_BASELINE.md`。该基线10/10 cell运行
+通过，但与D的完整输出hash为0/10一致，只能作跨框架描述性诊断。
+
+原生vLLM pinned Native UVA的CUDA Graph补充轮已于2026-09-03完成，独立入口为
+`REPRODUCE_E2_E3_NATIVE_UVA_CUDAGRAPH.md`。E2使用eager Prefill+Decode Graph并通过
+8/8点；E3使用Prefill/Decode双Graph并通过10/10点。该补充轮不改变本文只运行ours的
+联合协议，也不能用其不同whole-Parameter placement构造equal-HBM排名。
 
 E2/E3最新成功轮的custom UVM为`68A3CA3F7E2D57082767C59`、
 `6965f8ee1a22029c5f83d602093318b3cca5241fa6c2ecb3839552d08e974547`；E10使用后续
@@ -351,6 +360,13 @@ ours/remote 加速比。
 
 ```text
 experiments/eurosys_moe_offload_evaluation/RESULTS_E0_E12_LATEST_CONSOLIDATED_20260831.md
+```
+
+原生Native UVA CUDA Graph补充结果和复现入口为：
+
+```text
+experiments/eurosys_moe_offload_evaluation/RESULTS_E2_E3_NATIVE_UVA_CUDAGRAPH_20260903.md
+experiments/reproduce/REPRODUCE_E2_E3_NATIVE_UVA_CUDAGRAPH.md
 ```
 
 不要把上述分目录证据伪装成同一冷进程统计轮，也不要与早期C1/C4/C8/C16、B1/B8或

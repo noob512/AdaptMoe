@@ -1,0 +1,28 @@
+{
+  "schema": "h_vllm_stock_uvm_v1",
+  "repeats": 1,
+  "arms": [
+    "device_resident",
+    "stock_uvm_demand"
+  ],
+  "models": [
+    "DeepSeek-V2-Lite BF16",
+    "Qwen3-30B-A3B FP8"
+  ],
+  "concurrencies": [
+    1,
+    16
+  ],
+  "transport": "none",
+  "execution": "eager direct batch",
+  "cpu_offload_gb": 0,
+  "warmup_requests": 3,
+  "uvm": {
+    "allocation": "cudaMallocManaged",
+    "advice": false,
+    "prefetch": false,
+    "policy": false,
+    "stock_srcversion": "85A79790636BBD99BA3E43B"
+  },
+  "runner": "/home/ubuntu/nvidia-uvm-gpu/experiments/eurosys_moe_offload_evaluation/direct_batch_c16_vllm_runner.py"
+}

@@ -55,6 +55,59 @@ def aggregate(values: list[float], *, seed: int) -> dict[str, Any]:
     }
 
 
+def sequence_agreement(
+    reference: list[list[int]], candidate: list[list[int]]
+) -> dict[str, Any]:
+    """Describe autoregressive agreement without treating FP drift as failure.
+
+    E9 deliberately changes which FP8 experts execute on the GPU and the batch
+    formation used by SGLang.  Those changes can move a greedy argmax at a
+    near-tie even though all requests execute the same model.  The formal gate
+    therefore requires exact output for arms that do not change the numerical
+    path, and repeat stability for every arm.  This helper preserves the full
+    cross-arm disagreement as a reported diagnostic.
+    """
+
+    require(len(reference) == len(candidate), "request count mismatch")
+    exact_requests = 0
+    equal_tokens = 0
+    token_count = 0
+    common_prefix_tokens = 0
+    per_request: list[dict[str, Any]] = []
+    for index, (expected, actual) in enumerate(zip(reference, candidate)):
+        require(len(expected) == len(actual), f"request {index}: token count mismatch")
+        exact = expected == actual
+        exact_requests += int(exact)
+        equal = sum(left == right for left, right in zip(expected, actual))
+        prefix = next(
+            (offset for offset, pair in enumerate(zip(expected, actual)) if pair[0] != pair[1]),
+            len(expected),
+        )
+        equal_tokens += equal
+        token_count += len(expected)
+        common_prefix_tokens += prefix
+        per_request.append(
+            {
+                "request_index": index,
+                "exact": exact,
+                "equal_token_positions": equal,
+                "token_count": len(expected),
+                "common_prefix_tokens": prefix,
+            }
+        )
+    request_count = len(reference)
+    return {
+        "exact_requests": exact_requests,
+        "request_count": request_count,
+        "exact_request_fraction": exact_requests / request_count,
+        "equal_token_positions": equal_tokens,
+        "token_count": token_count,
+        "equal_token_position_fraction": equal_tokens / token_count,
+        "mean_common_prefix_tokens": common_prefix_tokens / request_count,
+        "per_request": per_request,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_root", type=Path)
@@ -77,6 +130,9 @@ def main() -> int:
     seen: set[tuple[int, str]] = set()
     metrics: dict[tuple[str, str, str], list[float]] = defaultdict(list)
     hashes: dict[str, set[str]] = defaultdict(set)
+    arm_hashes: dict[tuple[str, str], set[str]] = defaultdict(set)
+    block_hashes: dict[tuple[int, str, str], str] = {}
+    sequences: dict[tuple[int, str, str], list[list[int]]] = {}
     samples: list[dict[str, Any]] = []
     for block_raw, _position, arm, case_label, _rc in rows:
         block = int(block_raw)
@@ -105,6 +161,23 @@ def main() -> int:
             require(phase.get("all_requests_produced_fixed_output") is True, f"{case_label}/{phase_name}: output")
             output_hash = str(phase["output_fingerprints_sha256"])
             hashes[phase_name].add(output_hash)
+            arm_hashes[(arm, phase_name)].add(output_hash)
+            block_hashes[(block, arm, phase_name)] = output_hash
+            phase_sequences: list[list[int]] = []
+            for request in phase.get("requests", []):
+                ids = request.get("output_token_ids")
+                require(
+                    isinstance(ids, list)
+                    and len(ids) == int(phase["expected_output_tokens"]) // int(phase["request_count"])
+                    and all(isinstance(token, int) and not isinstance(token, bool) for token in ids),
+                    f"{case_label}/{phase_name}: complete output token IDs",
+                )
+                phase_sequences.append(ids)
+            require(
+                len(phase_sequences) == int(phase["request_count"]),
+                f"{case_label}/{phase_name}: request sequence count",
+            )
+            sequences[(block, arm, phase_name)] = phase_sequences
             values = {
                 "throughput_tps": float(phase["output_tokens_per_second"]),
                 "mean_ttft_ms": float(phase["mean_ttft_ms"]),
@@ -117,7 +190,59 @@ def main() -> int:
                 metrics[(arm, phase_name, metric)].append(value)
             samples.append({"block": block, "arm": arm, "case": case_label, "phase": phase_name, "output_sha256": output_hash, **values})
     require(len(seen) == blocks * len(expected_arms), "incomplete block/arm coverage")
-    require(all(len(values) == 1 for values in hashes.values()), "exact output drift across E9 arms")
+
+    # Repeated cold processes of the same arm must be bitwise deterministic.
+    # The controls below do not change expert placement or batch formation, so
+    # they must also match baseline exactly.  Uniform placement and no-mixed do
+    # change the floating-point execution/reduction path and are reported, but
+    # are not incorrectly required to preserve an autoregressive token suffix.
+    repeat_stability = {
+        arm: {
+            phase: len(arm_hashes[(arm, phase)]) == 1
+            for phase in ("c1", "c8")
+        }
+        for arm in sorted(expected_arms)
+    }
+    require(
+        all(value for phases in repeat_stability.values() for value in phases.values()),
+        "one or more E9 arms are not repeat-stable across cold process blocks",
+    )
+    exact_control_arms = ("baseline", "threads7", "threads28", "eager", "no_overlap")
+    control_exact: dict[str, dict[str, bool]] = {}
+    for arm in exact_control_arms:
+        control_exact[arm] = {}
+        for phase in ("c1", "c8"):
+            matches = all(
+                block_hashes[(block, arm, phase)]
+                == block_hashes[(block, "baseline", phase)]
+                for block in range(1, blocks + 1)
+            )
+            control_exact[arm][phase] = matches
+            require(matches, f"{arm}/{phase}: exact control output drift")
+
+    cross_arm_agreement: dict[str, dict[str, dict[str, Any]]] = {}
+    for arm in sorted(expected_arms):
+        cross_arm_agreement[arm] = {}
+        for phase in ("c1", "c8"):
+            by_block = [
+                sequence_agreement(
+                    sequences[(block, "baseline", phase)],
+                    sequences[(block, arm, phase)],
+                )
+                for block in range(1, blocks + 1)
+            ]
+            cross_arm_agreement[arm][phase] = {
+                "blocks": by_block,
+                "exact_requests": sum(item["exact_requests"] for item in by_block),
+                "request_count": sum(item["request_count"] for item in by_block),
+                "equal_token_positions": sum(item["equal_token_positions"] for item in by_block),
+                "token_count": sum(item["token_count"] for item in by_block),
+            }
+            cell = cross_arm_agreement[arm][phase]
+            cell["exact_request_fraction"] = cell["exact_requests"] / cell["request_count"]
+            cell["equal_token_position_fraction"] = (
+                cell["equal_token_positions"] / cell["token_count"]
+            )
 
     summary: dict[str, Any] = {}
     seed = 20260828
@@ -139,8 +264,27 @@ def main() -> int:
         "case_count": len(rows),
         "arms": config["arms"],
         "numa_scope": config["numa_scope"],
-        "exact_outputs_equal_across_arms": True,
-        "output_sha256": {phase: next(iter(values)) for phase, values in hashes.items()},
+        "correctness_gate": {
+            "status": "ok",
+            "same_arm_repeat_stability_required": True,
+            "same_arm_repeat_stability": repeat_stability,
+            "exact_control_arms": list(exact_control_arms),
+            "exact_controls_match_baseline": control_exact,
+            "numerical_path_arms": ["uniform", "no_mixed"],
+            "numerical_path_policy": (
+                "reported token agreement; exact suffix equality is not a gate because "
+                "placement/batch formation changes floating-point reduction paths"
+            ),
+        },
+        "exact_outputs_equal_across_all_arms": all(len(values) == 1 for values in hashes.values()),
+        "same_arm_output_sha256": {
+            arm: {
+                phase: next(iter(arm_hashes[(arm, phase)]))
+                for phase in ("c1", "c8")
+            }
+            for arm in sorted(expected_arms)
+        },
+        "cross_arm_token_agreement_vs_baseline": cross_arm_agreement,
         "samples": samples,
         "aggregate": summary,
     }

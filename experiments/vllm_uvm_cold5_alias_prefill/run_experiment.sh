@@ -214,7 +214,7 @@ arm_name() {
 
 run_arm() {
   local symbol="$1" arm_dir="$2" batch_order="$3"
-  local arm execution capture_sizes offload_gb alias alias_eager trace
+  local arm execution capture_sizes offload_gb alias alias_eager trace copy_trace
   arm="$(arm_name "${symbol}")"
   mkdir "${arm_dir}"
   : >"${arm_dir}/cpu_offload_manifest.jsonl"
@@ -228,12 +228,16 @@ run_arm() {
   alias=0
   alias_eager=0
   trace=0
+  copy_trace=0
   case "${symbol}" in
     T) trace=1 ;;
     Z) execution=full_graph_all; capture_sizes=1,4,314,1217 ;;
     A) alias=1; alias_eager=1; offload_gb=1.25 ;;
     G) alias=1; offload_gb=1.25; execution=full_graph_all; capture_sizes=1,4,314,1217 ;;
   esac
+  if [[ "${alias}" == 1 && "${PERFORMANCE_COPY_TRACE}" == 1 ]]; then
+    copy_trace=1
+  fi
 
   local -a envs=(
     VLLM_USE_UVM=0
@@ -255,7 +259,7 @@ run_arm() {
     VLLM_UVM_INCREMENTAL_EXPERT_OFFLOAD_ENABLE=0
     VLLM_UVM_DYNAMIC_EXPERT_SWAP_ENABLE=0
     VLLM_UVM_INIT_WEIGHT_WARM_OFFLOAD_ENABLE=0
-    VLLM_CPU_OFFLOAD_COPY_TRACE="$([[ "${alias}" == 1 ]] && echo 1 || echo 0)"
+    VLLM_CPU_OFFLOAD_COPY_TRACE="${copy_trace}"
     VLLM_CPU_OFFLOAD_COPY_SYNC=0
     VLLM_CPU_OFFLOAD_MANIFEST_FILE="${arm_dir}/cpu_offload_manifest.jsonl"
     VLLM_CPU_OFFLOAD_MANIFEST_RESET=1
@@ -334,6 +338,7 @@ run_suite() {
       MEASUREMENT_REPEATS="${MEASUREMENT_REPEATS:-1}"
       WARMUP_DECODE_STEPS="${WARMUP_DECODE_STEPS:-1}"
       MEASURED_DECODE_STEPS="${MEASURED_DECODE_STEPS:-2}"
+      PERFORMANCE_COPY_TRACE="${PERFORMANCE_COPY_TRACE:-1}"
       ;;
     qualify)
       order="${ORDER:-TZAG}"
@@ -341,6 +346,7 @@ run_suite() {
       MEASUREMENT_REPEATS="${MEASUREMENT_REPEATS:-2}"
       WARMUP_DECODE_STEPS="${WARMUP_DECODE_STEPS:-2}"
       MEASURED_DECODE_STEPS="${MEASURED_DECODE_STEPS:-4}"
+      PERFORMANCE_COPY_TRACE="${PERFORMANCE_COPY_TRACE:-1}"
       ;;
     formal)
       # Keep the historical three-process order by default, but allow the
@@ -373,10 +379,15 @@ run_suite() {
       MEASUREMENT_REPEATS="${MEASUREMENT_REPEATS:-3}"
       WARMUP_DECODE_STEPS="${WARMUP_DECODE_STEPS:-5}"
       MEASURED_DECODE_STEPS="${MEASURED_DECODE_STEPS:-8}"
+      # Performance samples must not include per-forward JSON trace I/O.  The
+      # alias geometry is certified from driver/runtime diagnostics instead.
+      PERFORMANCE_COPY_TRACE="${PERFORMANCE_COPY_TRACE:-0}"
       ;;
     *) die "unknown mode ${mode}" ;;
   esac
   [[ "${order}" =~ ^[TZAG]+$ ]] || die "ORDER contains an unknown arm"
+  [[ "${PERFORMANCE_COPY_TRACE}" =~ ^[01]$ ]] \
+    || die "PERFORMANCE_COPY_TRACE must be 0 or 1"
 
   local run_root="${RUN_ROOT:-${SCRIPT_DIR}/artifacts/$(date -u +%Y%m%dT%H%M%SZ)_${mode}}"
   [[ ! -e "${run_root}" ]] || die "RUN_ROOT already exists"
@@ -394,7 +405,8 @@ run_suite() {
   "${VLLM_PY}" - "${run_root}/run_config.json" "${mode}" "${order}" \
     "${CONDITIONING_REPEATS}" "${MEASUREMENT_REPEATS}" \
     "${WARMUP_DECODE_STEPS}" "${MEASURED_DECODE_STEPS}" \
-    "${MODEL:-${DEFAULT_MODEL}}" "${EVAL_FIXTURE:-${DEFAULT_FIXTURE}}" <<'PY'
+    "${MODEL:-${DEFAULT_MODEL}}" "${EVAL_FIXTURE:-${DEFAULT_FIXTURE}}" \
+    "${PERFORMANCE_COPY_TRACE}" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 
@@ -408,6 +420,7 @@ from pathlib import Path
     measured_decode_steps,
     model,
     fixture,
+    performance_copy_trace,
 ) = sys.argv[1:]
 model_path = Path(model).resolve()
 fixture_path = Path(fixture).resolve()
@@ -423,6 +436,7 @@ json.dump({
     "measurement_repeats": int(measurement_repeats),
     "warmup_decode_steps": int(warmup_decode_steps),
     "measured_decode_steps": int(measured_decode_steps),
+    "performance_copy_trace": int(performance_copy_trace),
     "model": str(model_path),
     "model_config_sha256": hashlib.sha256(
         (model_path / "config.json").read_bytes()

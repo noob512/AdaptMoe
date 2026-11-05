@@ -24,6 +24,7 @@ than every design statement in the manuscript, define the current interface.
 - [Mixed-scheduling experiment entry point](experiments/adaptmoe_token_threshold_sharegpt_compare/README.md)
 - [Earlier separate-scheduling and Graph protocols](experiments/reproduce/README.md)
 - [Static-alias CUDA Graph transport](docs/cudagraph_static_alias_transport.md)
+- [Paper source and figure reproduction](my_paper/README.md)
 
 ## Execution modes
 

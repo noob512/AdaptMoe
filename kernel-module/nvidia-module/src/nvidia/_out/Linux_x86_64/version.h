@@ -1,1 +1,0 @@
-#define NVIDIA_VERSION "595.71.05"

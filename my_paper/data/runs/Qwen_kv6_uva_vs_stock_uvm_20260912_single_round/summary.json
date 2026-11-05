@@ -1,0 +1,455 @@
+{
+  "schema": "qwen_kv6_uva_vs_stock_uvm_summary_v1",
+  "run_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round",
+  "kv_cache_bytes": 6442450944,
+  "kv_cache_gib": 6,
+  "cells": 20,
+  "logical_pairs": 10,
+  "uva_ok": 8,
+  "uvm_ok": 10,
+  "comparable_pairs": 8,
+  "matching_output_pairs": 8,
+  "complete_protocol": true,
+  "uvm_allocator_audit": {
+    "log_count": 10,
+    "all_required_disable_flags_present": true,
+    "explicit_prefetch_or_advice_matches": 0,
+    "all_have_managed_allocation_trace": true,
+    "logs": [
+      {
+        "path": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/long_generation/c1/uvm_allocations.log",
+        "required_flags_present": true,
+        "forbidden_explicit_operations": [],
+        "trace_alloc_present": true
+      },
+      {
+        "path": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/long_generation/c16/uvm_allocations.log",
+        "required_flags_present": true,
+        "forbidden_explicit_operations": [],
+        "trace_alloc_present": true
+      },
+      {
+        "path": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/medium_context/c1/uvm_allocations.log",
+        "required_flags_present": true,
+        "forbidden_explicit_operations": [],
+        "trace_alloc_present": true
+      },
+      {
+        "path": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/medium_context/c16/uvm_allocations.log",
+        "required_flags_present": true,
+        "forbidden_explicit_operations": [],
+        "trace_alloc_present": true
+      },
+      {
+        "path": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/ordinary_chat/c1/uvm_allocations.log",
+        "required_flags_present": true,
+        "forbidden_explicit_operations": [],
+        "trace_alloc_present": true
+      },
+      {
+        "path": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/ordinary_chat/c16/uvm_allocations.log",
+        "required_flags_present": true,
+        "forbidden_explicit_operations": [],
+        "trace_alloc_present": true
+      },
+      {
+        "path": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/rag_summary/c1/uvm_allocations.log",
+        "required_flags_present": true,
+        "forbidden_explicit_operations": [],
+        "trace_alloc_present": true
+      },
+      {
+        "path": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/rag_summary/c16/uvm_allocations.log",
+        "required_flags_present": true,
+        "forbidden_explicit_operations": [],
+        "trace_alloc_present": true
+      },
+      {
+        "path": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/short_dialogue/c1/uvm_allocations.log",
+        "required_flags_present": true,
+        "forbidden_explicit_operations": [],
+        "trace_alloc_present": true
+      },
+      {
+        "path": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/short_dialogue/c16/uvm_allocations.log",
+        "required_flags_present": true,
+        "forbidden_explicit_operations": [],
+        "trace_alloc_present": true
+      }
+    ]
+  },
+  "rows": [
+    {
+      "workload": "short_dialogue",
+      "concurrency": 1,
+      "mode": "native_uva_6g",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": 6656924760,
+      "actual_offload_gib": 6.199744306504726,
+      "ttft_ms": 120.50581099902047,
+      "tpot_ms": 38.40642858068027,
+      "e2e_ms": 1311.1050970001088,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/native_uva_6g/qwen/short_dialogue/c1"
+    },
+    {
+      "workload": "short_dialogue",
+      "concurrency": 1,
+      "mode": "stock_uvm_demand",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": null,
+      "actual_offload_gib": null,
+      "ttft_ms": 2310.159704000398,
+      "tpot_ms": 116.58909551612939,
+      "e2e_ms": 5924.421665000409,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/short_dialogue/c1"
+    },
+    {
+      "workload": "short_dialogue",
+      "concurrency": 16,
+      "mode": "native_uva_6g",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": 6656924760,
+      "actual_offload_gib": 6.199744306504726,
+      "ttft_ms": 1045.5101540010219,
+      "tpot_ms": 83.66145935483914,
+      "e2e_ms": 3639.015394001035,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/native_uva_6g/qwen/short_dialogue/c16"
+    },
+    {
+      "workload": "short_dialogue",
+      "concurrency": 16,
+      "mode": "stock_uvm_demand",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": null,
+      "actual_offload_gib": null,
+      "ttft_ms": 2985.8076149994304,
+      "tpot_ms": 142.84386177420063,
+      "e2e_ms": 7413.96732999965,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/short_dialogue/c16"
+    },
+    {
+      "workload": "ordinary_chat",
+      "concurrency": 1,
+      "mode": "native_uva_6g",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": 6656924760,
+      "actual_offload_gib": 6.199744306504726,
+      "ttft_ms": 290.7087830008095,
+      "tpot_ms": 38.88025837794004,
+      "e2e_ms": 5228.501596999195,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/native_uva_6g/qwen/ordinary_chat/c1"
+    },
+    {
+      "workload": "ordinary_chat",
+      "concurrency": 1,
+      "mode": "stock_uvm_demand",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": null,
+      "actual_offload_gib": null,
+      "ttft_ms": 917.7406010003324,
+      "tpot_ms": 70.52352816534999,
+      "e2e_ms": 9874.228677999781,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/ordinary_chat/c1"
+    },
+    {
+      "workload": "ordinary_chat",
+      "concurrency": 16,
+      "mode": "native_uva_6g",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": 6656924760,
+      "actual_offload_gib": 6.199744306504726,
+      "ttft_ms": 2928.3721489991876,
+      "tpot_ms": 91.44411347243856,
+      "e2e_ms": 14541.774559998885,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/native_uva_6g/qwen/ordinary_chat/c16"
+    },
+    {
+      "workload": "ordinary_chat",
+      "concurrency": 16,
+      "mode": "stock_uvm_demand",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": null,
+      "actual_offload_gib": null,
+      "ttft_ms": 3853.39149200081,
+      "tpot_ms": 125.44261501574596,
+      "e2e_ms": 19784.603599000548,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/ordinary_chat/c16"
+    },
+    {
+      "workload": "medium_context",
+      "concurrency": 1,
+      "mode": "native_uva_6g",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": 6656924760,
+      "actual_offload_gib": 6.199744306504726,
+      "ttft_ms": 1171.6812110007595,
+      "tpot_ms": 39.24168178740743,
+      "e2e_ms": 6155.374798001503,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/native_uva_6g/qwen/medium_context/c1"
+    },
+    {
+      "workload": "medium_context",
+      "concurrency": 1,
+      "mode": "stock_uvm_demand",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": null,
+      "actual_offload_gib": null,
+      "ttft_ms": 1007.4457159989834,
+      "tpot_ms": 71.27544283464412,
+      "e2e_ms": 10059.426955998788,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/medium_context/c1"
+    },
+    {
+      "workload": "medium_context",
+      "concurrency": 16,
+      "mode": "native_uva_6g",
+      "status": "OOM",
+      "returncode": 1,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": 6656924760,
+      "actual_offload_gib": 6.199744306504726,
+      "ttft_ms": null,
+      "tpot_ms": null,
+      "e2e_ms": null,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/native_uva_6g/qwen/medium_context/c16"
+    },
+    {
+      "workload": "medium_context",
+      "concurrency": 16,
+      "mode": "stock_uvm_demand",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": null,
+      "actual_offload_gib": null,
+      "ttft_ms": 20415.38406700056,
+      "tpot_ms": 200.95359442518568,
+      "e2e_ms": 45936.49055899914,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/medium_context/c16"
+    },
+    {
+      "workload": "rag_summary",
+      "concurrency": 1,
+      "mode": "native_uva_6g",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": 6656924760,
+      "actual_offload_gib": 6.199744306504726,
+      "ttft_ms": 3244.3234350012062,
+      "tpot_ms": 37.980531850384224,
+      "e2e_ms": 8067.850980000003,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/native_uva_6g/qwen/rag_summary/c1"
+    },
+    {
+      "workload": "rag_summary",
+      "concurrency": 1,
+      "mode": "stock_uvm_demand",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": null,
+      "actual_offload_gib": null,
+      "ttft_ms": 3615.8691860000545,
+      "tpot_ms": 92.64576689763383,
+      "e2e_ms": 15381.88158199955,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/rag_summary/c1"
+    },
+    {
+      "workload": "rag_summary",
+      "concurrency": 16,
+      "mode": "native_uva_6g",
+      "status": "OOM",
+      "returncode": 1,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": 6656924760,
+      "actual_offload_gib": 6.199744306504726,
+      "ttft_ms": null,
+      "tpot_ms": null,
+      "e2e_ms": null,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/native_uva_6g/qwen/rag_summary/c16"
+    },
+    {
+      "workload": "rag_summary",
+      "concurrency": 16,
+      "mode": "stock_uvm_demand",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": null,
+      "actual_offload_gib": null,
+      "ttft_ms": 90252.74686400007,
+      "tpot_ms": 165.48392752755052,
+      "e2e_ms": 135058.12417299967,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/rag_summary/c16"
+    },
+    {
+      "workload": "long_generation",
+      "concurrency": 1,
+      "mode": "native_uva_6g",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": 6656924760,
+      "actual_offload_gib": 6.199744306504726,
+      "ttft_ms": 292.69831700003124,
+      "tpot_ms": 38.18872214285914,
+      "e2e_ms": 19807.135332001053,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/native_uva_6g/qwen/long_generation/c1"
+    },
+    {
+      "workload": "long_generation",
+      "concurrency": 1,
+      "mode": "stock_uvm_demand",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": null,
+      "actual_offload_gib": null,
+      "ttft_ms": 1989.1678470012266,
+      "tpot_ms": 71.36624377103642,
+      "e2e_ms": 38457.31841400084,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/long_generation/c1"
+    },
+    {
+      "workload": "long_generation",
+      "concurrency": 16,
+      "mode": "native_uva_6g",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": 6656924760,
+      "actual_offload_gib": 6.199744306504726,
+      "ttft_ms": 2886.495153999931,
+      "tpot_ms": 86.65249915459998,
+      "e2e_ms": 47165.92222200052,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/native_uva_6g/qwen/long_generation/c16"
+    },
+    {
+      "workload": "long_generation",
+      "concurrency": 16,
+      "mode": "stock_uvm_demand",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": null,
+      "actual_offload_gib": null,
+      "ttft_ms": 4901.161259000219,
+      "tpot_ms": 169.82161337181978,
+      "e2e_ms": 91680.00569200012,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_20260912_single_round/cases/stock_uvm_demand/qwen/long_generation/c16"
+    }
+  ],
+  "pairs": [
+    {
+      "workload": "short_dialogue",
+      "concurrency": 1,
+      "comparable": true,
+      "outputs_match": true,
+      "uvm_over_uva_ttft": 19.1705253451983,
+      "uvm_over_uva_tpot": 3.035666158627872,
+      "uvm_over_uva_e2e": 4.518647420832899
+    },
+    {
+      "workload": "short_dialogue",
+      "concurrency": 16,
+      "comparable": true,
+      "outputs_match": true,
+      "uvm_over_uva_ttft": 2.8558379883477554,
+      "uvm_over_uva_tpot": 1.7074034193970615,
+      "uvm_over_uva_e2e": 2.0373553083127027
+    },
+    {
+      "workload": "ordinary_chat",
+      "concurrency": 1,
+      "comparable": true,
+      "outputs_match": true,
+      "uvm_over_uva_ttft": 3.156907030902389,
+      "uvm_over_uva_tpot": 1.8138646991441747,
+      "uvm_over_uva_e2e": 1.8885389044668015
+    },
+    {
+      "workload": "ordinary_chat",
+      "concurrency": 16,
+      "comparable": true,
+      "outputs_match": true,
+      "uvm_over_uva_ttft": 1.3158817581698967,
+      "uvm_over_uva_tpot": 1.3717954087176385,
+      "uvm_over_uva_e2e": 1.3605357116058925
+    },
+    {
+      "workload": "medium_context",
+      "concurrency": 1,
+      "comparable": true,
+      "outputs_match": true,
+      "uvm_over_uva_ttft": 0.8598291980277648,
+      "uvm_over_uva_tpot": 1.8163197800945488,
+      "uvm_over_uva_e2e": 1.6342509247795656
+    },
+    {
+      "workload": "medium_context",
+      "concurrency": 16,
+      "comparable": false,
+      "outputs_match": null,
+      "uvm_over_uva_ttft": null,
+      "uvm_over_uva_tpot": null,
+      "uvm_over_uva_e2e": null
+    },
+    {
+      "workload": "rag_summary",
+      "concurrency": 1,
+      "comparable": true,
+      "outputs_match": true,
+      "uvm_over_uva_ttft": 1.1145217973616461,
+      "uvm_over_uva_tpot": 2.4392961968671485,
+      "uvm_over_uva_e2e": 1.906564910548155
+    },
+    {
+      "workload": "rag_summary",
+      "concurrency": 16,
+      "comparable": false,
+      "outputs_match": null,
+      "uvm_over_uva_ttft": null,
+      "uvm_over_uva_tpot": null,
+      "uvm_over_uva_e2e": null
+    },
+    {
+      "workload": "long_generation",
+      "concurrency": 1,
+      "comparable": true,
+      "outputs_match": true,
+      "uvm_over_uva_ttft": 6.795966124400416,
+      "uvm_over_uva_tpot": 1.8687779995377798,
+      "uvm_over_uva_e2e": 1.9415891177291014
+    },
+    {
+      "workload": "long_generation",
+      "concurrency": 16,
+      "comparable": true,
+      "outputs_match": true,
+      "uvm_over_uva_ttft": 1.6979627532748442,
+      "uvm_over_uva_tpot": 1.9598005254162914,
+      "uvm_over_uva_e2e": 1.9437763828825558
+    }
+  ]
+}

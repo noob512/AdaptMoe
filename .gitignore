@@ -9,6 +9,10 @@
 /workloads/vllm/vllm/**/*.o
 /workloads/vllm/vllm/**/*.obj
 
+# CMake FetchContent checkouts are downloaded build dependencies. They are
+# recreated from the pinned revisions in workloads/vllm/vllm/cmake/.
+/workloads/vllm/vllm/.deps/
+
 # Global: never commit local virtual environments
 .venv/
 venv/
@@ -49,6 +53,12 @@ CMakeFiles/
 .*.cmd
 Module.symvers
 modules.order
+*.d
+*.md5
+*.to_be_processed
+*.part
+**/_out/
+*.o_binary
 
 # Global: profiling and debug artifacts
 *.dSYM/
@@ -81,7 +91,17 @@ workloads/vllm/results/uvm_kv_bench_single_process.log
 # hundreds of megabytes of logs. Keep source, frozen plans, and written
 # reports in git, but never the generated run directories.
 **/artifacts/
+**/runs/
+**/analysis*/
+**/checks/
+**/final_audit/
+**/cache/
+**/figures/
 /experiments/uvm_static_alias_original_va/result*.json
+
+# Generated calibration and request traces are local inputs, not source.
+/experiments/eurosys_moe_offload_evaluation/inputs/generated/
+/experiments/eurosys_moe_offload_evaluation/inputs/sharegpt_trace_20261013/
 
 # Written experiment outcomes stay off the main branch. Reproduction
 # protocols under experiments/reproduce/ remain tracked.
@@ -104,11 +124,46 @@ workloads/vllm/results/uvm_kv_bench_single_process.log
 
 # Locally compiled UVM probe executable (keep the .cu source only)
 /workloads/vllm/vllm/uvm_test/managed_to_cuda_malloc_reuse_probe
+/workloads/vllm/vllm/uvm_test/uvm_to_uvm_reuse_probe
+/experiments/uvm_slot_cuda_fence_probe/uvm_slot_cuda_fence_probe
+
+# Calibration tensors and local firmware documentation are generated inputs.
+/experiments/**/inputs/**/*.pt
+/kernel-module/nvidia-module/nouveau/nouveau_firmware_layout.ods
 
 # Local manuscript copies and editor state (keep the files on disk).
 /.vscode/
 /AdaptMoE__*.pdf
-/my_paper/
+/my_paper/*
+!/my_paper/README.md
+!/my_paper/AdaptMoe.md
+!/my_paper/README.txt
+!/my_paper/SIAGLAN.tex
+!/my_paper/sample-base.bib
+!/my_paper/ACM-Reference-Format.bst
+!/my_paper/acmart.cls
+!/my_paper/acmauthoryear.bbx
+!/my_paper/acmauthoryear.cbx
+!/my_paper/acmdatamodel.dbx
+!/my_paper/acmnumeric.bbx
+!/my_paper/acmnumeric.cbx
+!/my_paper/figures/
+!/my_paper/figures/scripts/
+!/my_paper/figures/scripts/**
+!/my_paper/figures/data/
+!/my_paper/figures/data/**
+!/my_paper/figures/captions/
+!/my_paper/figures/captions/**
+!/my_paper/figures/tables/
+!/my_paper/figures/tables/**
+!/my_paper/data/
+!/my_paper/data/processed/
+!/my_paper/data/processed/**
+!/my_paper/data/runs/
+!/my_paper/data/runs/**/summary.json
+!/my_paper/data/runs/**/protocol.json
+/my_paper/**/__pycache__/
+/my_paper/**/*.pyc
 /my_paper.zip
 /paper/*.pdf
 /paper/eurosys.bib
@@ -129,3 +184,10 @@ workloads/vllm/results/uvm_kv_bench_single_process.log
 *.nsys-rep
 *.qdrep
 *.ncu-rep
+
+# Paper-rendered figures and LaTeX build output are reproducible from source.
+/my_paper/**/*.pdf
+/my_paper/**/*.png
+/my_paper/**/*.aux
+/my_paper/**/*.log
+/my_paper/**/*.out

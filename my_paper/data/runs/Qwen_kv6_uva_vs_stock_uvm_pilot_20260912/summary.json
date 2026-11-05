@@ -1,0 +1,68 @@
+{
+  "schema": "qwen_kv6_uva_vs_stock_uvm_summary_v1",
+  "run_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_pilot_20260912",
+  "kv_cache_bytes": 6442450944,
+  "kv_cache_gib": 6,
+  "cells": 2,
+  "logical_pairs": 1,
+  "uva_ok": 1,
+  "uvm_ok": 1,
+  "comparable_pairs": 1,
+  "matching_output_pairs": 1,
+  "complete_protocol": false,
+  "uvm_allocator_audit": {
+    "log_count": 1,
+    "all_required_disable_flags_present": true,
+    "explicit_prefetch_or_advice_matches": 0,
+    "all_have_managed_allocation_trace": true,
+    "logs": [
+      {
+        "path": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_pilot_20260912/cases/stock_uvm_demand/qwen/short_dialogue/c1/uvm_allocations.log",
+        "required_flags_present": true,
+        "forbidden_explicit_operations": [],
+        "trace_alloc_present": true
+      }
+    ]
+  },
+  "rows": [
+    {
+      "workload": "short_dialogue",
+      "concurrency": 1,
+      "mode": "native_uva_6g",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": 6656924760,
+      "actual_offload_gib": 6.199744306504726,
+      "ttft_ms": 120.36759299917321,
+      "tpot_ms": 37.76209561287796,
+      "e2e_ms": 1290.9925569983898,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_pilot_20260912/cases/native_uva_6g/qwen/short_dialogue/c1"
+    },
+    {
+      "workload": "short_dialogue",
+      "concurrency": 1,
+      "mode": "stock_uvm_demand",
+      "status": "ok",
+      "returncode": 0,
+      "kv_cache_bytes": 6442450944,
+      "actual_offload_bytes": null,
+      "actual_offload_gib": null,
+      "ttft_ms": 1591.110679999474,
+      "tpot_ms": 77.67317654842402,
+      "e2e_ms": 3998.9791530006187,
+      "case_root": "/home/ubuntu/nvidia-uvm-gpu/my_paper/data/runs/Qwen_kv6_uva_vs_stock_uvm_pilot_20260912/cases/stock_uvm_demand/qwen/short_dialogue/c1"
+    }
+  ],
+  "pairs": [
+    {
+      "workload": "short_dialogue",
+      "concurrency": 1,
+      "comparable": true,
+      "outputs_match": true,
+      "uvm_over_uva_ttft": 13.21876296064509,
+      "uvm_over_uva_tpot": 2.056908529248447,
+      "uvm_over_uva_e2e": 3.097600471298152
+    }
+  ]
+}

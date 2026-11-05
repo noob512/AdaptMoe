@@ -282,6 +282,13 @@ def validate_result_config(
         == ("1" if trace else "0"),
         f"{path}: trace environment differs",
     )
+    expected_copy_trace = (
+        str(int(run_config.get("performance_copy_trace", -1))) if alias else "0"
+    )
+    require(
+        environment.get("VLLM_CPU_OFFLOAD_COPY_TRACE") == expected_copy_trace,
+        f"{path}: copy trace environment differs",
+    )
     for key in (
         "VLLM_UVM_INCREMENTAL_EXPERT_OFFLOAD_ENABLE",
         "VLLM_UVM_DYNAMIC_EXPERT_SWAP_ENABLE",
@@ -424,6 +431,9 @@ def verify(run_root: Path) -> dict[str, Any]:
     prefill_samples: dict[str, dict[int, list[float]]] = defaultdict(
         lambda: defaultdict(list)
     )
+    decode_samples: dict[str, dict[int, list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     expected_hash_keys = expected_output_hash_keys(
         conditioning_repeats=int(run_config["conditioning_repeats"]),
         measurement_repeats=int(run_config["measurement_repeats"]),
@@ -453,16 +463,25 @@ def verify(run_root: Path) -> dict[str, Any]:
                 continue
             batch = int(cycle["batch_size"])
             prefill_samples[arm][batch].append(float(cycle["prefill_elapsed_ms"]))
+            decode = cycle.get("decode_step_ms", {})
+            values = [float(value) for value in decode.get("samples", [])]
+            require(
+                len(values) == int(run_config["measured_decode_steps"]),
+                f"{path}: measured decode sample count differs",
+            )
+            decode_samples[arm][batch].extend(values)
 
     require(
         set(execution_reference_hashes) == set(execution_reference_arms),
         "correctness reference absent",
     )
     performance: dict[str, dict[str, Any]] = {}
+    decode_performance: dict[str, dict[str, Any]] = {}
     arm_counts = Counter(str(result["arm"]) for _, result in results)
     measurement_repeats = int(run_config["measurement_repeats"])
     for arm in ("Z", "A", "G"):
         performance[arm] = {}
+        decode_performance[arm] = {}
         for batch in (1, 4):
             expected_sample_count = arm_counts[arm] * measurement_repeats
             require(
@@ -470,18 +489,36 @@ def verify(run_root: Path) -> dict[str, Any]:
                 f"{arm} batch {batch}: sample count differs",
             )
             performance[arm][str(batch)] = summarize(prefill_samples[arm][batch])
+            expected_decode_count = (
+                expected_sample_count * int(run_config["measured_decode_steps"])
+            )
+            require(
+                len(decode_samples[arm][batch]) == expected_decode_count,
+                f"{arm} batch {batch}: decode sample count differs",
+            )
+            decode_performance[arm][str(batch)] = summarize(
+                decode_samples[arm][batch]
+            )
 
     comparisons: dict[str, dict[str, float]] = {}
     for batch in (1, 4):
         control = performance["Z"][str(batch)]["median_ms"]
         eager = performance["A"][str(batch)]["median_ms"]
         graph = performance["G"][str(batch)]["median_ms"]
+        eager_decode = decode_performance["A"][str(batch)]["median_ms"]
+        graph_decode = decode_performance["G"][str(batch)]["median_ms"]
         comparisons[str(batch)] = {
             "alias_eager_vs_all_gpu_graph_percent":
                 (eager / control - 1.0) * 100.0,
             "alias_graph_vs_all_gpu_graph_percent":
                 (graph / control - 1.0) * 100.0,
             "alias_graph_vs_alias_eager_percent": (graph / eager - 1.0) * 100.0,
+            "alias_graph_prefill_speedup": eager / graph,
+            "alias_graph_prefill_latency_reduction_percent":
+                (1.0 - graph / eager) * 100.0,
+            "alias_graph_decode_speedup": eager_decode / graph_decode,
+            "alias_graph_decode_latency_reduction_percent":
+                (1.0 - graph_decode / eager_decode) * 100.0,
         }
 
     route_evidence = route_summary(run_root, plan)
@@ -536,13 +573,16 @@ def verify(run_root: Path) -> dict[str, Any]:
             for name, members in execution_reference_arms.items()
         },
         "performance_comparison_note": (
-            "Primary comparison is alias_graph versus all_gpu_graph. "
+            "Core Graph-support ablation is alias_graph versus alias_eager. "
+            "Formal alias performance arms disable copy trace and per-forward "
+            "manifest I/O. Primary legacy comparison is alias_graph versus "
+            "all_gpu_graph. "
             "route_trace_control is not a performance baseline because tracing "
-            "synchronizes routing data to the CPU; no untraced all-GPU eager "
-            "arm is present."
+            "synchronizes routing data to the CPU."
         ),
         "route_evidence": route_evidence,
         "prefill_performance": performance,
+        "decode_performance": decode_performance,
         "comparisons": comparisons,
     }
 

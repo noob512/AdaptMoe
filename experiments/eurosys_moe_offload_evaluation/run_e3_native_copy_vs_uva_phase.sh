@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 VLLM_ROOT="${REPO_ROOT}/workloads/vllm/vllm"
 VLLM_PY="${VLLM_ROOT}/.venv/bin/python"
-RUNNER="${REPO_ROOT}/experiments/vllm_p3_pinned_uva_phase_compare/benchmark_phase_steps.py"
+RUNNER="${E3_NATIVE_PHASE_RUNNER_OVERRIDE:-${REPO_ROOT}/experiments/vllm_p3_pinned_uva_phase_compare/benchmark_phase_steps.py}"
 MODEL="${MODEL:-/home/ubuntu/.cache/huggingface/hub/models--Qwen--Qwen3-30B-A3B-FP8/snapshots/d206ba732169f29bb77fbf80fc2c4b81d4d30782}"
 FIXTURE_ROOT="${FIXTURE_ROOT:-${SCRIPT_DIR}/inputs/generated/eurosys-pa-v2-20260824/qwen3_30b_a3b_fp8}"
 RUN_ROOT="${1:-${SCRIPT_DIR}/artifacts/e3-native-copy-vs-uva-phase-$(date -u +%Y%m%dT%H%M%SZ)}"
@@ -14,6 +14,8 @@ ATTENTION_BACKEND="${ATTENTION_BACKEND:-FLASH_ATTN}"
 CONDITIONING_REPEATS="${CONDITIONING_REPEATS:-1}"
 MEASUREMENT_REPEATS="${MEASUREMENT_REPEATS:-1}"
 BATCH_FILTER="${BATCH_FILTER:-1,8}"
+ARM_FILTER="${ARM_FILTER:-copy,uva}"
+CUDAGRAPH_MODE="${CUDAGRAPH_MODE:-NONE}"
 WORKLOAD_FILTER="${WORKLOAD_FILTER:-short_dialogue,ordinary_chat,medium_context,rag_summary,long_generation}"
 TIMEOUT_SEC="${TIMEOUT_SEC:-7200}"
 KV_BYTES_PER_TOKEN=98304
@@ -67,11 +69,15 @@ kv_bytes() {
 offload_gib() {
   local workload="$1" batch="$2"
   if [[ "${workload}" == rag_summary && "${batch}" == 16 ]]; then
-    echo 20.25
+    echo "${RAG_B16_OFFLOAD_GIB:-20.25}"
   elif [[ "${workload}" == rag_summary && "${batch}" == 8 ]]; then
     echo 13.5
   elif [[ "${workload}" == rag_summary \
-      || ( "${workload}" == medium_context && ( "${batch}" == 8 || "${batch}" == 16 ) ) ]]; then
+      || ( "${batch}" == 16 \
+           && ( "${workload}" == ordinary_chat \
+                || "${workload}" == medium_context \
+                || "${workload}" == long_generation ) ) \
+      || ( "${workload}" == medium_context && "${batch}" == 8 ) ]]; then
     echo 7.875
   else
     echo 2.25
@@ -121,6 +127,9 @@ run_one() {
     MKL_NUM_THREADS=14
     CUDA_VISIBLE_DEVICES=0
   )
+  if [[ "${CUDAGRAPH_MODE}" != NONE ]]; then
+    environment+=(VLLM_CUDAGRAPH_DISPATCH_AUDIT=1)
+  fi
   printf '%s\n' "${environment[@]}" >"${case_dir}/environment.txt"
   {
     printf 'cd %q && env ' "${VLLM_ROOT}"
@@ -139,7 +148,8 @@ run_one() {
       --kv-cache-memory-bytes "${kv}" --cpu-offload-gb "${offload}" \
       --max-model-len "${max_model}" --max-num-seqs "${batch}" \
       --max-num-batched-tokens "${max_batched}" \
-      --gpu-memory-utilization 0.97 --seed 0
+      --gpu-memory-utilization 0.97 --seed 0 \
+      --cudagraph-mode "${CUDAGRAPH_MODE}"
     printf '\n'
   } >"${case_dir}/command.txt"
 
@@ -161,7 +171,8 @@ run_one() {
         --kv-cache-memory-bytes "${kv}" --cpu-offload-gb "${offload}" \
         --max-model-len "${max_model}" --max-num-seqs "${batch}" \
         --max-num-batched-tokens "${max_batched}" \
-        --gpu-memory-utilization 0.97 --seed 0
+        --gpu-memory-utilization 0.97 --seed 0 \
+        --cudagraph-mode "${CUDAGRAPH_MODE}"
   ) >"${case_dir}/run.log" 2>&1
   rc=$?
   set +e
@@ -209,11 +220,13 @@ nvidia-smi -q >"${RUN_ROOT}/provenance/nvidia-smi-q.txt"
 lscpu >"${RUN_ROOT}/provenance/lscpu.txt"
 uname -a >"${RUN_ROOT}/provenance/uname.txt"
 jq -n --arg attention "${ATTENTION_BACKEND}" --arg batch_filter "${BATCH_FILTER}" \
+  --arg arm_filter "${ARM_FILTER}" --arg cudagraph_mode "${CUDAGRAPH_MODE}" \
   --arg workload_filter "${WORKLOAD_FILTER}" \
   --argjson conditioning "${CONDITIONING_REPEATS}" \
   --argjson measurement "${MEASUREMENT_REPEATS}" \
-  '{schema:"eurosys_e3_native_copy_vs_uva_phase_v1",process_blocks:1,
+  '{schema:"eurosys_e3_native_copy_vs_uva_phase_v2",process_blocks:1,
     arms:["copy","uva"],batch_filter:$batch_filter,workload_filter:$workload_filter,
+    arm_filter:$arm_filter,cudagraph_mode:$cudagraph_mode,
     workloads:["short_dialogue","ordinary_chat","medium_context","rag_summary","long_generation"],
     phases:["strict_complete_prefill_step","strict_cached_one_token_decode_steps"],
     transport:"none",attention_backend:$attention,
@@ -232,6 +245,7 @@ for wi in "${!workloads[@]}"; do
   for batch in "${batches[@]}"; do
     if (( cell_index % 2 == 0 )); then arms=(uva copy); else arms=(copy uva); fi
     for arm in "${arms[@]}"; do
+      [[ ",${ARM_FILTER}," == *",${arm},"* ]] || continue
       if ! run_one "${arm}" "${workloads[$wi]}" "${prompts[$wi]}" \
         "${outputs[$wi]}" "${batch}"; then
         failed=1

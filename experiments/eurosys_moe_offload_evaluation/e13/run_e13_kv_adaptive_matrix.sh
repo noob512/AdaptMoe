@@ -29,6 +29,12 @@ PHASE_RUNNER="${E13_DIR}/e13_tier_steady_phase_runner.py"
 VERIFY_PHASE="${E13_DIR}/verify_e13_tier_steady_phase.py"
 K2_K6_ROUNDTRIP_RUNNER="${E13_DIR}/e13_k2_k6_roundtrip_runner.py"
 VERIFY_K2_K6_ROUNDTRIP="${E13_DIR}/verify_e13_k2_k6_roundtrip.py"
+VERIFY_RAG_PRESSURE_MATRIX="${E13_DIR}/verify_e13_rag_pressure_matrix.py"
+PLOT_RAG_PRESSURE_MATRIX="${E13_DIR}/plot_e13_rag_pressure_matrix.py"
+VERIFY_RAG_CONCURRENCY_SWEEP="${E13_DIR}/verify_e13_rag_concurrency_sweep.py"
+PLOT_RAG_CONCURRENCY_SWEEP="${E13_DIR}/plot_e13_rag_concurrency_sweep.py"
+VERIFY_PARTITION_MOTIVATION="${E13_DIR}/verify_e13_partition_motivation.py"
+PLOT_PARTITION_MOTIVATION="${REPO_ROOT}/my_paper/figures/scripts/fig_kv_expert_partition_crossover.py"
 VERIFY_SHORT_BATCH="${E13_DIR}/verify_e13_short_batch.py"
 VERIFY_SHORT_BATCH_MATRIX="${E13_DIR}/verify_e13_short_batch_matrix.py"
 VERIFY_SHORT_GRAPH_MATRIX="${E13_DIR}/verify_e13_short_graph_matrix.py"
@@ -70,7 +76,11 @@ static_preflight_e13() {
     "${AGGREGATE}" "${PLOT}" "${TESTS}" "${PREPARE_TEACHER}" \
     "${ANALYZE_TEACHER}" "${TEACHER_PROCESSOR}" "${PHASE_RUNNER}" \
     "${VERIFY_PHASE}" "${K2_K6_ROUNDTRIP_RUNNER}" \
-    "${VERIFY_K2_K6_ROUNDTRIP}" "${VERIFY_SHORT_BATCH}" \
+    "${VERIFY_K2_K6_ROUNDTRIP}" "${VERIFY_RAG_PRESSURE_MATRIX}" \
+    "${PLOT_RAG_PRESSURE_MATRIX}" \
+    "${VERIFY_RAG_CONCURRENCY_SWEEP}" "${PLOT_RAG_CONCURRENCY_SWEEP}" \
+    "${VERIFY_PARTITION_MOTIVATION}" "${PLOT_PARTITION_MOTIVATION}" \
+    "${VERIFY_SHORT_BATCH}" \
     "${VERIFY_SHORT_BATCH_MATRIX}" "${VERIFY_SHORT_GRAPH_MATRIX}" \
     "${VERIFY_SHORT_GRAPH_ROUNDTRIP}" \
     "${VERIFY_SHORT_B128_ABBA}" \
@@ -89,6 +99,10 @@ static_preflight_e13() {
     "${TESTS}" "${PREPARE_TEACHER}" "${ANALYZE_TEACHER}" \
     "${TEACHER_PROCESSOR}" "${PHASE_RUNNER}" "${VERIFY_PHASE}" \
     "${K2_K6_ROUNDTRIP_RUNNER}" "${VERIFY_K2_K6_ROUNDTRIP}" \
+    "${VERIFY_RAG_PRESSURE_MATRIX}" \
+    "${PLOT_RAG_PRESSURE_MATRIX}" \
+    "${VERIFY_RAG_CONCURRENCY_SWEEP}" "${PLOT_RAG_CONCURRENCY_SWEEP}" \
+    "${VERIFY_PARTITION_MOTIVATION}" "${PLOT_PARTITION_MOTIVATION}" \
     "${VERIFY_SHORT_BATCH}" "${VERIFY_SHORT_BATCH_MATRIX}" \
     "${VERIFY_SHORT_GRAPH_MATRIX}" "${VERIFY_SHORT_GRAPH_ROUNDTRIP}" \
     "${VERIFY_SHORT_B128_ABBA}"
@@ -701,6 +715,285 @@ run_k2_k6_roundtrip_once_e13() {
     || die_e13 "K2/K6 round-trip incomplete: cases=${failures}, verify=${verify_rc}"
 }
 
+run_rag_pressure_matrix_once_e13() {
+  [[ "${ALLOW_GPU_RUN:-0}" == 1 ]] \
+    || die_e13 "GPU execution requires ALLOW_GPU_RUN=1"
+  static_preflight_e13
+  runtime_preflight
+  local run_root="${RUN_ROOT:-${REPO_ROOT}/experiments/eurosys_moe_offload_evaluation/artifacts/e13-rag-pressure-k2-k4-k6-adaptive-$(date -u +%Y%m%dT%H%M%SZ)-attempt-01}"
+  [[ ! -e "${run_root}" ]] || die_e13 "RUN_ROOT already exists: ${run_root}"
+  mkdir -p "${run_root}"
+  run_root="$(cd "${run_root}" && pwd)"
+  RUN_ROOT_ACTIVE="${run_root}"
+  module_snapshot "${run_root}/module.before.json" "${STOCK_UVM}"
+  load_custom_module
+  module_snapshot "${run_root}/module.custom.json" "${CUSTOM_UVM}"
+  git -C "${REPO_ROOT}" status --short >"${run_root}/git_status.txt"
+  sha256sum "${CONFIG}" "${K2_K6_ROUNDTRIP_RUNNER}" \
+    "${VERIFY_RAG_PRESSURE_MATRIX}" "${PLOT_RAG_PRESSURE_MATRIX}" \
+    "${TEACHER_PROCESSOR}" \
+    "${MODEL}/config.json" "${NAMES}" "${BASE_PLAN}" "${PLAN_CLASSES}" \
+    "${CUSTOM_UVM}" >"${run_root}/input_sha256.txt"
+  cp -- "${CONFIG}" "${run_root}/config.snapshot.json"
+  printf 'arm\tdirectory\treturncode\n' >"${run_root}/execution_status.tsv"
+
+  E13_CASE_RUNNER="${K2_K6_ROUNDTRIP_RUNNER}"
+  E13_K2_K6_MEASUREMENT_SCOPE=rag_pressure_matrix
+  E13_K2_K6_FULL_SEPARATE_GRAPH=0
+  export E13_K2_K6_MEASUREMENT_SCOPE E13_K2_K6_FULL_SEPARATE_GRAPH
+  local failures=0 arm case_dir rc
+  for arm in fixed_k2 fixed_k4 fixed_k6 roundtrip; do
+    case_dir="${run_root}/${arm}"
+    if run_case_e13 qualification 0 20260913 "${arm}" "${case_dir}"; then
+      rc=0
+    else
+      rc=$?
+      failures=$((failures + 1))
+      tail -n 260 "${case_dir}/run.log" >&2 || true
+    fi
+    printf '%s\t%s\t%s\n' "${arm}" "${case_dir#${run_root}/}" "${rc}" \
+      >>"${run_root}/execution_status.tsv"
+  done
+  unset E13_CASE_RUNNER E13_K2_K6_MEASUREMENT_SCOPE \
+    E13_K2_K6_FULL_SEPARATE_GRAPH
+
+  restore_stock || die_e13 "failed to restore stock nvidia_uvm"
+  module_snapshot "${run_root}/module.after.json" "${STOCK_UVM}"
+  restart_exporters
+  local verify_rc=0
+  set +e
+  "${VLLM_PY}" "${VERIFY_RAG_PRESSURE_MATRIX}" "${run_root}" \
+    --output "${run_root}/verification.json" \
+    >"${run_root}/verify.log" 2>"${run_root}/verify.err"
+  verify_rc=$?
+  if (( verify_rc == 0 )); then
+    "${VLLM_PY}" "${PLOT_RAG_PRESSURE_MATRIX}" \
+      "${run_root}/verification.json" "${run_root}/analysis" \
+      >>"${run_root}/verify.log" 2>>"${run_root}/verify.err"
+    verify_rc=$?
+  fi
+  set -e
+  echo "RUN_ROOT=${run_root}"
+  echo "verification=${run_root}/verification.json"
+  echo "summary=${run_root}/summary.md"
+  (( failures == 0 && verify_rc == 0 )) \
+    || die_e13 "RAG pressure matrix incomplete: cases=${failures}, verify=${verify_rc}"
+}
+
+run_rag_concurrency_sweep_once_e13() {
+  [[ "${ALLOW_GPU_RUN:-0}" == 1 ]] \
+    || die_e13 "GPU execution requires ALLOW_GPU_RUN=1"
+  static_preflight_e13
+  runtime_preflight
+  local run_root="${RUN_ROOT:-${REPO_ROOT}/experiments/eurosys_moe_offload_evaluation/artifacts/e13-rag-b1-b8-k2-k4-k6-adaptive-$(date -u +%Y%m%dT%H%M%SZ)-attempt-01}"
+  [[ ! -e "${run_root}" ]] || die_e13 "RUN_ROOT already exists: ${run_root}"
+  mkdir -p "${run_root}"
+  run_root="$(cd "${run_root}" && pwd)"
+  RUN_ROOT_ACTIVE="${run_root}"
+  module_snapshot "${run_root}/module.before.json" "${STOCK_UVM}"
+  load_custom_module
+  module_snapshot "${run_root}/module.custom.json" "${CUSTOM_UVM}"
+  git -C "${REPO_ROOT}" status --short >"${run_root}/git_status.txt"
+  sha256sum "${CONFIG}" "${K2_K6_ROUNDTRIP_RUNNER}" \
+    "${VERIFY_RAG_CONCURRENCY_SWEEP}" "${PLOT_RAG_CONCURRENCY_SWEEP}" \
+    "${TEACHER_PROCESSOR}" "${MODEL}/config.json" "${NAMES}" \
+    "${BASE_PLAN}" "${PLAN_CLASSES}" "${CUSTOM_UVM}" \
+    >"${run_root}/input_sha256.txt"
+  cp -- "${CONFIG}" "${run_root}/config.snapshot.json"
+  printf 'arm\tdirectory\treturncode\n' >"${run_root}/execution_status.tsv"
+
+  E13_CASE_RUNNER="${K2_K6_ROUNDTRIP_RUNNER}"
+  E13_K2_K6_MEASUREMENT_SCOPE=rag_concurrency_sweep
+  E13_K2_K6_FULL_SEPARATE_GRAPH=0
+  export E13_K2_K6_MEASUREMENT_SCOPE E13_K2_K6_FULL_SEPARATE_GRAPH
+  local failures=0 arm case_dir rc
+  for arm in fixed_k2 fixed_k4 fixed_k6 roundtrip; do
+    case_dir="${run_root}/${arm}"
+    if run_case_e13 qualification 0 20260913 "${arm}" "${case_dir}"; then
+      rc=0
+    else
+      rc=$?
+      failures=$((failures + 1))
+      tail -n 260 "${case_dir}/run.log" >&2 || true
+    fi
+    printf '%s\t%s\t%s\n' "${arm}" "${case_dir#${run_root}/}" "${rc}" \
+      >>"${run_root}/execution_status.tsv"
+  done
+  unset E13_CASE_RUNNER E13_K2_K6_MEASUREMENT_SCOPE \
+    E13_K2_K6_FULL_SEPARATE_GRAPH
+
+  restore_stock || die_e13 "failed to restore stock nvidia_uvm"
+  module_snapshot "${run_root}/module.after.json" "${STOCK_UVM}"
+  restart_exporters
+  local verify_rc=0
+  set +e
+  "${VLLM_PY}" "${VERIFY_RAG_CONCURRENCY_SWEEP}" "${run_root}" \
+    --output "${run_root}/verification.json" \
+    >"${run_root}/verify.log" 2>"${run_root}/verify.err"
+  verify_rc=$?
+  if (( verify_rc == 0 )); then
+    "${VLLM_PY}" "${PLOT_RAG_CONCURRENCY_SWEEP}" \
+      "${run_root}/verification.json" "${run_root}/analysis" \
+      >>"${run_root}/verify.log" 2>>"${run_root}/verify.err"
+    verify_rc=$?
+  fi
+  set -e
+  echo "RUN_ROOT=${run_root}"
+  echo "verification=${run_root}/verification.json"
+  echo "summary=${run_root}/summary.md"
+  (( failures == 0 && verify_rc == 0 )) \
+    || die_e13 "RAG B1-B8 concurrency sweep incomplete: cases=${failures}, verify=${verify_rc}"
+}
+
+run_partition_motivation_e13() {
+  [[ "${ALLOW_GPU_RUN:-0}" == 1 ]] \
+    || die_e13 "GPU execution requires ALLOW_GPU_RUN=1"
+  static_preflight_e13
+  runtime_preflight
+  local run_root="${RUN_ROOT:-${REPO_ROOT}/experiments/eurosys_moe_offload_evaluation/artifacts/e13-partition-motivation-$(date -u +%Y%m%dT%H%M%SZ)-attempt-01}"
+  local resume="${E13_MOTIVATION_RESUME:-0}"
+  if [[ "${resume}" == 1 ]]; then
+    [[ -d "${run_root}" ]] || die_e13 "resume RUN_ROOT does not exist: ${run_root}"
+  else
+    [[ ! -e "${run_root}" ]] || die_e13 "RUN_ROOT already exists: ${run_root}"
+  fi
+  mkdir -p "${run_root}"
+  run_root="$(cd "${run_root}" && pwd)"
+  RUN_ROOT_ACTIVE="${run_root}"
+  module_snapshot "${run_root}/module.$([[ "${resume}" == 1 ]] && echo resume- || true)before.json" "${STOCK_UVM}"
+  load_custom_module
+  module_snapshot "${run_root}/module.custom.json" "${CUSTOM_UVM}"
+  git -C "${REPO_ROOT}" status --short >"${run_root}/git_status.txt"
+  sha256sum "${CONFIG}" "${K2_K6_ROUNDTRIP_RUNNER}" \
+    "${VERIFY_PARTITION_MOTIVATION}" "${PLOT_PARTITION_MOTIVATION}" \
+    "${TEACHER_PROCESSOR}" "${MODEL}/config.json" "${NAMES}" \
+    "${BASE_PLAN}" "${PLAN_CLASSES}" "${CUSTOM_UVM}" \
+    >"${run_root}/input_sha256.txt"
+  cp -- "${CONFIG}" "${run_root}/config.snapshot.json"
+  printf 'kind\tworkload\tarm\trepeat_index\tseed\tdirectory\treturncode\n' \
+    >"${run_root}/execution_status.tsv"
+
+  E13_CASE_RUNNER="${K2_K6_ROUNDTRIP_RUNNER}"
+  E13_K2_K6_MEASUREMENT_SCOPE=partition_motivation
+  E13_K2_K6_FULL_SEPARATE_GRAPH=0
+  export E13_CASE_RUNNER E13_K2_K6_MEASUREMENT_SCOPE \
+    E13_K2_K6_FULL_SEPARATE_GRAPH
+  local failures=0 workload arm repeat_index seed case_dir rc arms_text
+  local -a seeds=(20260901 20260917)
+  case_is_reusable() {
+    local candidate="$1"
+    [[ -f "${candidate}/result.json" && -f "${candidate}/returncode.txt" ]] || return 1
+    [[ "$(<"${candidate}/returncode.txt")" == 0 ]] || return 1
+    "${VLLM_PY}" - "${candidate}/result.json" <<'PY' >/dev/null
+import json, sys
+d=json.load(open(sys.argv[1], encoding="utf-8"))
+raise SystemExit(0 if d.get("status") == "ok" else 1)
+PY
+  }
+  for workload in long_c2 short_b128; do
+    E13_MOTIVATION_WORKLOAD="${workload}"
+    E13_MOTIVATION_DIAGNOSTIC=0
+    E13_DYNAMIC_EXPERT_SWAP_ENABLE=0
+    export E13_MOTIVATION_WORKLOAD E13_MOTIVATION_DIAGNOSTIC \
+      E13_DYNAMIC_EXPERT_SWAP_ENABLE
+    if [[ "${workload}" == long_c2 ]]; then
+      arms_text="fixed_k6 fixed_k4 fixed_k2"
+    else
+      arms_text="fixed_k2 fixed_k4 fixed_k6"
+    fi
+    for arm in ${arms_text}; do
+      for repeat_index in 0 1; do
+        seed="${seeds[${repeat_index}]}"
+        case_dir="${run_root}/performance/${workload}/${arm}/repeat-${repeat_index}"
+        if [[ "${resume}" == 1 ]] && case_is_reusable "${case_dir}"; then
+          rc=0
+          echo "partition motivation: reusing ${case_dir#${run_root}/}"
+        elif run_case_e13 qualification "${repeat_index}" "${seed}" "${arm}" "${case_dir}"; then
+          rc=0
+        else
+          rc=$?
+          failures=$((failures + 1))
+          tail -n 240 "${case_dir}/run.log" >&2 || true
+        fi
+        printf 'performance\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+          "${workload}" "${arm}" "${repeat_index}" "${seed}" \
+          "${case_dir#${run_root}/}" "${rc}" >>"${run_root}/execution_status.tsv"
+        echo "partition motivation: performance ${workload} ${arm} repeat ${repeat_index} rc=${rc}"
+        if [[ "${workload}" == long_c2 && "${arm}" == fixed_k6 && "${repeat_index}" == 0 && "${rc}" != 0 ]]; then
+          restore_stock || true
+          restart_exporters || true
+          die_e13 "Long-C2 K6 calibration process failed"
+        fi
+        if [[ "${workload}" == long_c2 && "${arm}" == fixed_k6 && "${repeat_index}" == 0 && "${rc}" == 0 ]]; then
+          "${VLLM_PY}" - "${case_dir}/result.json" <<'PY'
+import json, sys
+d=json.load(open(sys.argv[1], encoding="utf-8"))
+m=d["segments"][0]["measurement"]
+assert m["status"] == "ok", m["status"]
+assert m["max_scheduler_running_requests"] == 2, m["max_scheduler_running_requests"]
+assert 4.5 <= m["required_kv_gib"] <= 5.2, m["required_kv_gib"]
+assert 4.5 <= m["max_observed_active_kv_gib"] <= 5.2, m["max_observed_active_kv_gib"]
+print("Long-C2 calibration accepted:", m["required_kv_gib"], m["max_observed_active_kv_gib"])
+PY
+        fi
+      done
+    done
+  done
+
+  E13_MOTIVATION_DIAGNOSTIC=1
+  E13_DYNAMIC_EXPERT_SWAP_ENABLE=1
+  export E13_MOTIVATION_DIAGNOSTIC E13_DYNAMIC_EXPERT_SWAP_ENABLE
+  while read -r workload arm; do
+    E13_MOTIVATION_WORKLOAD="${workload}"
+    export E13_MOTIVATION_WORKLOAD
+    case_dir="${run_root}/diagnostic/${workload}/${arm}"
+    if [[ "${resume}" == 1 ]] && case_is_reusable "${case_dir}"; then
+      rc=0
+      echo "partition motivation: reusing ${case_dir#${run_root}/}"
+    elif run_case_e13 qualification 0 20260929 "${arm}" "${case_dir}"; then
+      rc=0
+    else
+      rc=$?
+      failures=$((failures + 1))
+      tail -n 240 "${case_dir}/run.log" >&2 || true
+    fi
+    printf 'diagnostic\t%s\t%s\t0\t20260929\t%s\t%s\n' \
+      "${workload}" "${arm}" "${case_dir#${run_root}/}" "${rc}" \
+      >>"${run_root}/execution_status.tsv"
+    echo "partition motivation: diagnostic ${workload} ${arm} rc=${rc}"
+  done <<'EOF'
+long_c2 fixed_k6
+short_b128 fixed_k2
+EOF
+  unset E13_CASE_RUNNER E13_K2_K6_MEASUREMENT_SCOPE \
+    E13_K2_K6_FULL_SEPARATE_GRAPH E13_MOTIVATION_WORKLOAD \
+    E13_MOTIVATION_DIAGNOSTIC E13_DYNAMIC_EXPERT_SWAP_ENABLE
+
+  restore_stock || die_e13 "failed to restore stock nvidia_uvm"
+  module_snapshot "${run_root}/module.after.json" "${STOCK_UVM}"
+  restart_exporters
+  local verify_rc=0 plot_rc=0
+  set +e
+  "${VLLM_PY}" "${VERIFY_PARTITION_MOTIVATION}" "${run_root}" \
+    --output "${run_root}/verification.json" \
+    >"${run_root}/verify.log" 2>"${run_root}/verify.err"
+  verify_rc=$?
+  if (( verify_rc == 0 )); then
+    uv run "${PLOT_PARTITION_MOTIVATION}" \
+      --verification "${run_root}/verification.json" \
+      >"${run_root}/plot.log" 2>"${run_root}/plot.err"
+    plot_rc=$?
+  else
+    plot_rc=1
+  fi
+  set -e
+  echo "RUN_ROOT=${run_root}"
+  echo "verification=${run_root}/verification.json"
+  echo "figure=${REPO_ROOT}/my_paper/figures/pdf/fig_kv_expert_partition_crossover.pdf"
+  (( failures == 0 && verify_rc == 0 && plot_rc == 0 )) \
+    || die_e13 "partition motivation incomplete: cases=${failures}, verify=${verify_rc}, plot=${plot_rc}"
+}
+
 run_short_batch_once_e13() {
   local short_batch="$1"
   [[ "${short_batch}" == 6 || "${short_batch}" == 64 || "${short_batch}" == 128 || "${short_batch}" == matrix ]] \
@@ -1141,6 +1434,15 @@ case "${1:-help}" in
   k2-k6-roundtrip-once)
     run_k2_k6_roundtrip_once_e13
     ;;
+  rag-pressure-matrix-once)
+    run_rag_pressure_matrix_once_e13
+    ;;
+  rag-concurrency-sweep-once)
+    run_rag_concurrency_sweep_once_e13
+    ;;
+  partition-motivation)
+    run_partition_motivation_e13
+    ;;
   short-b6-once)
     run_short_batch_once_e13 6
     ;;
@@ -1184,7 +1486,7 @@ case "${1:-help}" in
     "${VLLM_PY}" "${PLOT}" "$2" --config "${CONFIG}" --profile "$3"
     ;;
   *)
-    echo "usage: $0 {static-preflight|qualification|formal|capacity|numerical SOURCE_RUN_ROOT PROFILE|phase-once|k2-k6-roundtrip-once|short-b6-once|short-b64-once|short-b128-once|short-b128-decode-diagnose|short-b128-shrink-diagnose|short-batch-matrix-once|short-graph-matrix-once|short-graph-roundtrip-once|decode-diagnose|decode-backing-diagnose|decode-nsys-diagnose|verify RUN_ROOT PROFILE|aggregate RUN_ROOT PROFILE}" >&2
+    echo "usage: $0 {static-preflight|qualification|formal|capacity|numerical SOURCE_RUN_ROOT PROFILE|phase-once|k2-k6-roundtrip-once|rag-pressure-matrix-once|rag-concurrency-sweep-once|partition-motivation|short-b6-once|short-b64-once|short-b128-once|short-b128-decode-diagnose|short-b128-shrink-diagnose|short-batch-matrix-once|short-graph-matrix-once|short-graph-roundtrip-once|decode-diagnose|decode-backing-diagnose|decode-nsys-diagnose|verify RUN_ROOT PROFILE|aggregate RUN_ROOT PROFILE}" >&2
     exit 2
     ;;
 esac

@@ -1,6 +1,0 @@
-_out/Linux_x86_64/compare_mem.o: \
- src/libraries/libspdm/3.5.0/os_stub/memlib/compare_mem.c \
- ../common/sdk/nvidia/inc/cpuopsys.h \
- src/libraries/libspdm/3.5.0/include/hal/base.h
-../common/sdk/nvidia/inc/cpuopsys.h:
-src/libraries/libspdm/3.5.0/include/hal/base.h:

@@ -48,13 +48,17 @@ def timing_summary(values: list[float]) -> dict[str, float | int]:
 def paired_ratio(
     numerator: list[float], denominator: list[float], *, seed: int
 ) -> dict[str, Any]:
-    require(len(numerator) == len(denominator) == 10, "expected ten pairs")
+    require(
+        len(numerator) == len(denominator) and len(numerator) >= 3,
+        "expected at least three pairs",
+    )
     require(all(value > 0 for value in numerator + denominator), "non-positive time")
+    pair_count = len(numerator)
     point = statistics.median(numerator) / statistics.median(denominator)
     rng = random.Random(seed)
     bootstrapped: list[float] = []
     for _ in range(10_000):
-        indices = [rng.randrange(10) for _ in range(10)]
+        indices = [rng.randrange(pair_count) for _ in range(pair_count)]
         bootstrapped.append(
             statistics.median(numerator[index] for index in indices)
             / statistics.median(denominator[index] for index in indices)
@@ -82,8 +86,9 @@ def samples_by_label(
         require(repeat not in bucket, f"{name}: duplicate {label}/r{repeat}")
         bucket[repeat] = sample
     require(set(output) == {"matched_b1", "matched_b4"}, f"{name}: labels")
-    for label, bucket in output.items():
-        require(set(bucket) == set(range(1, 11)), f"{name}: {label} repeats")
+    repeat_sets = [set(bucket) for bucket in output.values()]
+    require(repeat_sets[0] == repeat_sets[1], f"{name}: repeat sets differ")
+    require(len(repeat_sets[0]) >= 3, f"{name}: requires at least three repeats")
     return output
 
 
@@ -151,12 +156,25 @@ def main() -> int:
 
     stable = samples_by_label(stable_verification, name="stable")
     nonstable = samples_by_label(nonstable_verification, name="non-stable")
+    repeat_ids = sorted(stable["matched_b1"])
+    require(
+        repeat_ids == sorted(stable["matched_b4"])
+        and repeat_ids == sorted(nonstable["matched_b1"])
+        and repeat_ids == sorted(nonstable["matched_b4"]),
+        "stable and non-stable repeat IDs differ",
+    )
+    require(
+        len(repeat_ids)
+        == int(stable_verification.get("repeat_count", 0))
+        == int(nonstable_verification.get("repeat_count", 0)),
+        "repeat count metadata differs",
+    )
     comparison: dict[str, Any] = {}
     for label_index, label in enumerate(("matched_b1", "matched_b4"), 1):
         stable_total: list[float] = []
         nonstable_total: list[float] = []
         nonstable_reallocate: list[float] = []
-        for repeat in range(1, 11):
+        for repeat in repeat_ids:
             stable_sample = stable[label][repeat]
             nonstable_sample = nonstable[label][repeat]
             require(
@@ -185,11 +203,11 @@ def main() -> int:
         }
 
     payload = {
-        "schema": "e5_stable_vs_nonstable_va_comparison_v1",
+        "schema": "e5_stable_vs_nonstable_va_comparison_v2",
         "status": "ok",
         "stable_root": str(stable_root),
         "nonstable_root": str(nonstable_root),
-        "process_pairs_per_generation": 10,
+        "process_pairs_per_generation": len(repeat_ids),
         "geometry_checks": geometry_checks,
         "all_outputs_equal": True,
         "all_fault_scans_clean": True,

@@ -7,6 +7,7 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import statistics
 import sys
@@ -19,10 +20,18 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PHASE_ROOT = REPO_ROOT / "experiments" / "vllm_p3_pinned_uva_phase_compare"
 GRAPH_ROOT = REPO_ROOT / "experiments" / "vllm_p3_static_alias_graph_integration"
+PHYSICAL_KV_ROOT = (
+    REPO_ROOT / "experiments" / "vllm_uvm_prefill_alias_decode_remote_graph"
+)
 sys.path.insert(0, str(PHASE_ROOT))
 sys.path.insert(0, str(GRAPH_ROOT))
+sys.path.insert(0, str(PHYSICAL_KV_ROOT))
 
 import benchmark_phase_steps as phase  # noqa: E402
+from benchmark_phase_switch_steps import (  # noqa: E402
+    kv_physical_snapshot,
+    validate_kv_physical_snapshot,
+)
 from benchmark_full_graph_steps import GraphCallTracker  # noqa: E402
 
 from e13_kv_adaptive_runner import (  # noqa: E402
@@ -48,6 +57,22 @@ HIGH_BATCH = 6
 MICRO_OUTPUT_TOKENS = 32
 LOW_OUTPUT_TOKENS = 32
 HIGH_OUTPUT_TOKENS = 16
+RAG_PRESSURE_REPEATS = 2
+RAG_PRESSURE_POINTS = (
+    ("low", 1, "k2"),
+    ("medium", 5, "k4"),
+    ("high", 6, "k6"),
+)
+RAG_SWEEP_POINTS = (
+    ("b1", 1, "k2"),
+    ("b2", 2, "k2"),
+    ("b3", 3, "k4"),
+    ("b4", 4, "k4"),
+    ("b5", 5, "k4"),
+    ("b6", 6, "k6"),
+    ("b7", 7, "k6"),
+    ("b8", 8, "k6"),
+)
 SHORT_B6_BATCH = 6
 SHORT_B64_BATCH = 64
 SHORT_B128_BATCH = 128
@@ -55,6 +80,16 @@ SHORT_B6_REPEATS = 3
 SHORT_MATRIX_BATCHES = (1, 16, 64)
 SHORT_GRAPH_MATRIX_BATCHES = (64, 128)
 SHORT_GRAPH_CAPTURE_SIZES = (64, 128, 8192)
+MOTIVATION_LONG_PROMPT_TOKENS = 26_000
+MOTIVATION_LONG_BATCH = 2
+MOTIVATION_LONG_OUTPUT_TOKENS = 128
+MOTIVATION_SHORT_PROMPT_TOKENS = 128
+MOTIVATION_SHORT_BATCH = 128
+MOTIVATION_SHORT_OUTPUT_TOKENS = 32
+MOTIVATION_MAX_MODEL_LEN = 28_672
+MOTIVATION_DECODE_WARMUP_STEPS = 8
+MOTIVATION_DECODE_MEASURED_STEPS = 16
+EXPERT_MAIN_BYTES = 4_718_592
 
 
 class ContractError(RuntimeError):
@@ -73,7 +108,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--profile", required=True)
     parser.add_argument(
         "--arm",
-        choices=("fixed_k2", "fixed_k6", "roundtrip"),
+        choices=("fixed_k2", "fixed_k4", "fixed_k6", "roundtrip"),
         required=True,
     )
     parser.add_argument("--seed", type=int, required=True)
@@ -82,12 +117,24 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def percentile(values: list[float], percent: float) -> float:
+    require(bool(values), "empty percentile distribution")
+    ordered = sorted(float(value) for value in values)
+    position = (len(ordered) - 1) * percent / 100.0
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    fraction = position - lower
+    return ordered[lower] * (1.0 - fraction) + ordered[upper] * fraction
+
+
 def distribution(values: list[float]) -> dict[str, float | int]:
     require(bool(values), "empty measurement distribution")
     return {
         "count": len(values),
         "mean": statistics.fmean(values),
         "median": statistics.median(values),
+        "p50": percentile(values, 50.0),
+        "p95": percentile(values, 95.0),
         "min": min(values),
         "max": max(values),
     }
@@ -102,6 +149,52 @@ def model_runner_from_llm(llm: Any) -> Any:
     worker = wrapper.worker
     require(worker is not None and worker.model_runner is not None, "model runner absent")
     return worker.model_runner
+
+
+def motivation_heat_metrics(raw: list[Any]) -> dict[str, Any]:
+    """Reduce one diagnostic Decode step to routing/placement metrics."""
+    require(len(raw) == 1, "single-worker heat snapshot required")
+    worker = raw[0]
+    require(
+        isinstance(worker, dict) and worker.get("ok") is True,
+        f"heat RPC failed: {worker!r}",
+    )
+    layers = worker.get("layers") or {}
+    require(len(layers) == 48, f"expected 48 MoE layers, got {len(layers)}")
+    total_assignments = 0
+    remote_assignments = 0
+    unique_active = 0
+    unique_remote_active = 0
+    route_rows: list[list[Any]] = []
+    for layer_name, value in sorted(layers.items()):
+        counts = [int(item) for item in value.get("expert_token_counts", ())]
+        require(bool(counts), f"{layer_name}: empty expert counts")
+        remote = {
+            int(item)
+            for key in ("remote_experts", "static_alias_owned_experts")
+            for item in value.get(key, ())
+        }
+        active = [index for index, count in enumerate(counts) if count > 0]
+        layer_total = sum(counts)
+        layer_remote = sum(counts[index] for index in remote if index < len(counts))
+        active_remote = [index for index in active if index in remote]
+        total_assignments += layer_total
+        remote_assignments += layer_remote
+        unique_active += len(active)
+        unique_remote_active += len(active_remote)
+        route_rows.append([str(layer_name), counts])
+    require(total_assignments > 0, "diagnostic Decode step has no route assignments")
+    layer_count = len(layers)
+    return {
+        "layer_count": layer_count,
+        "total_assignments": total_assignments,
+        "remote_assignments": remote_assignments,
+        "resident_hit_rate": 1.0 - remote_assignments / total_assignments,
+        "unique_active_experts_per_layer": unique_active / layer_count,
+        "unique_remote_experts_per_layer": unique_remote_active / layer_count,
+        "logical_remote_bytes": unique_remote_active * EXPERT_MAIN_BYTES,
+        "route_sha256": sha256_json(route_rows),
+    }
 
 
 def main() -> int:
@@ -131,6 +224,9 @@ def main() -> int:
             "short_matrix",
             "short_graph_matrix",
             "short_graph_roundtrip",
+            "rag_pressure_matrix",
+            "rag_concurrency_sweep",
+            "partition_motivation",
         },
         f"unknown measurement scope: {measurement_scope}",
     )
@@ -141,12 +237,23 @@ def main() -> int:
             "short_b128_abba",
             "short_b128_shrink_isolation",
             "short_graph_roundtrip",
+            "rag_pressure_matrix",
+            "rag_concurrency_sweep",
+            "partition_motivation",
         }
         or args.arm != "roundtrip",
         "short-batch scope only supports fixed arms",
     )
+    require(
+        args.arm != "fixed_k4"
+        or measurement_scope
+        in {"rag_pressure_matrix", "rag_concurrency_sweep", "partition_motivation"},
+        "fixed_k4 is only supported by a RAG pressure experiment",
+    )
     effective_max_num_seqs = (
-        SHORT_B128_BATCH
+        MOTIVATION_SHORT_BATCH
+        if measurement_scope == "partition_motivation"
+        else SHORT_B128_BATCH
         if measurement_scope
         in {
             "short_b128",
@@ -162,6 +269,16 @@ def main() -> int:
     tiers = {str(item["name"]): item for item in protocol["tiers"]}
     require(list(tiers) == ["k2", "k4", "k6"], "unexpected tier order")
     repo_root = args.repo_root.resolve()
+    motivation_workload = os.environ.get("E13_MOTIVATION_WORKLOAD", "").strip()
+    motivation_diagnostic = os.environ.get(
+        "E13_MOTIVATION_DIAGNOSTIC", "0"
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    if measurement_scope == "partition_motivation":
+        require(
+            motivation_workload in {"long_c2", "short_b128"},
+            f"bad motivation workload: {motivation_workload}",
+        )
+        require(args.arm != "roundtrip", "motivation scope supports fixed arms only")
     fixtures = {
         name: load_fixture(resolve_path(repo_root, protocol["fixtures"][name]))
         for name in ("short", "medium", "rag")
@@ -200,6 +317,15 @@ def main() -> int:
             "micro_repeats": MICRO_REPEATS,
             "low_repeats": LOW_REPEATS,
             "high_repeats": HIGH_REPEATS,
+            "rag_pressure_repeats": RAG_PRESSURE_REPEATS,
+            "rag_pressure_points": [
+                {"pressure": pressure, "batch_size": batch, "tier": tier}
+                for pressure, batch, tier in RAG_PRESSURE_POINTS
+            ],
+            "rag_sweep_points": [
+                {"pressure": pressure, "batch_size": batch, "tier": tier}
+                for pressure, batch, tier in RAG_SWEEP_POINTS
+            ],
             "switch_transaction_excluded": True,
             "post_switch_warmup_excluded": True,
             "single_cold_process_per_arm": True,
@@ -224,6 +350,19 @@ def main() -> int:
                 list(SHORT_GRAPH_CAPTURE_SIZES) if full_separate_graph else []
             ),
             "effective_max_num_seqs": effective_max_num_seqs,
+            "effective_max_model_len": (
+                MOTIVATION_MAX_MODEL_LEN
+                if measurement_scope == "partition_motivation"
+                else int(runtime["max_model_len"])
+            ),
+            "motivation_workload": (
+                motivation_workload
+                if measurement_scope == "partition_motivation"
+                else None
+            ),
+            "motivation_diagnostic": motivation_diagnostic,
+            "motivation_decode_warmup_steps": MOTIVATION_DECODE_WARMUP_STEPS,
+            "motivation_decode_measured_steps": MOTIVATION_DECODE_MEASURED_STEPS,
             "short_b64_fixture_tiling": (
                 "repeat_frozen_32_request_sequence_twice"
                 if measurement_scope in {"short_b64", "short_matrix"}
@@ -270,7 +409,11 @@ def main() -> int:
             pipeline_parallel_size=1,
             gpu_memory_utilization=float(runtime["gpu_memory_utilization"]),
             enforce_eager=not full_separate_graph,
-            max_model_len=int(runtime["max_model_len"]),
+            max_model_len=(
+                MOTIVATION_MAX_MODEL_LEN
+                if measurement_scope == "partition_motivation"
+                else int(runtime["max_model_len"])
+            ),
             max_num_seqs=effective_max_num_seqs,
             max_num_batched_tokens=int(runtime["max_num_batched_tokens"]),
             kv_cache_memory_bytes=int(runtime["kv_cache_memory_bytes"]),
@@ -372,6 +515,9 @@ def main() -> int:
             snapshot = phase.schedule_snapshot(output)
             snapshot["running_after"] = len(scheduler.running)
             snapshot["waiting_after"] = len(scheduler.waiting)
+            snapshot["phase_epoch_request_count"] = len(
+                getattr(scheduler, "_uvm_phase_epoch_request_ids", ())
+            )
             schedule_records.append(snapshot)
             return output
 
@@ -393,6 +539,8 @@ def main() -> int:
             )
             old_target = int(before_kv["current_target_blocks"])
             new_target = int(tier["target_blocks"])
+            before_kv_physical = kv_physical_snapshot(model_runner, old_target)
+            validate_kv_physical_snapshot(before_kv_physical)
             torch.cuda.synchronize()
             started = time.perf_counter()
             value = core.apply_uvm_kv_dynamic_pool_target(
@@ -411,6 +559,8 @@ def main() -> int:
             torch.cuda.synchronize()
             after_kv = queue_snapshot(core)
             after_plan = plan_snapshot(utils)
+            after_kv_physical = kv_physical_snapshot(model_runner, new_target)
+            validate_kv_physical_snapshot(after_kv_physical)
             after_graph_class = (
                 model_runner.model.cudagraph_class_diagnostics()
                 if full_separate_graph
@@ -443,6 +593,8 @@ def main() -> int:
                     "pending_plan_result": pending_plan,
                     "before_kv": before_kv,
                     "after_kv": after_kv,
+                    "before_kv_physical": before_kv_physical,
+                    "after_kv_physical": after_kv_physical,
                     "before_plan": before_plan,
                     "after_plan": after_plan,
                     "before_graph_class": before_graph_class,
@@ -482,16 +634,38 @@ def main() -> int:
         ) -> dict[str, Any]:
             nonlocal request_serial
             require(not llm.llm_engine.has_unfinished_requests(), f"{label}: engine busy")
-            source_fixture = fixtures[workload]
-            selected = [
-                source_fixture[index % len(source_fixture)]
-                for index in range(batch_size)
-            ]
+            if workload == "motivation_long":
+                source_fixture = fixtures["rag"]
+                selected = []
+                for index in range(batch_size):
+                    source = list(
+                        source_fixture[index % len(source_fixture)]["prompt_token_ids"]
+                    )
+                    repeats = (MOTIVATION_LONG_PROMPT_TOKENS + len(source) - 1) // len(source)
+                    tokens = (source * repeats)[:MOTIVATION_LONG_PROMPT_TOKENS]
+                    selected.append(
+                        {
+                            "prompt_token_ids": tokens,
+                            "prompt_tokens": len(tokens),
+                            "prompt_sha256": hashlib.sha256(
+                                ",".join(str(token) for token in tokens).encode("ascii")
+                            ).hexdigest(),
+                        }
+                    )
+            else:
+                source_fixture = fixtures[workload]
+                selected = [
+                    source_fixture[index % len(source_fixture)]
+                    for index in range(batch_size)
+                ]
             prompts = [
                 TokensPrompt(prompt_token_ids=list(item["prompt_token_ids"]))
                 for item in selected
             ]
-            targets = list(CONTROLLED_TARGET_TOKEN_IDS[:output_tokens])
+            targets = list(
+                (CONTROLLED_TARGET_TOKEN_IDS * 4)[:output_tokens]
+            )
+            require(len(targets) == output_tokens, f"{label}: target length differs")
             samplings = []
             for index in range(batch_size):
                 logical = f"{args.arm}/{label}/{role}/{repeat_index}/{index}"
@@ -529,7 +703,24 @@ def main() -> int:
             final_outputs: list[Any] = []
             step_ms: list[float] = []
             graph_step_deltas: list[dict[str, int]] = []
+            route_steps: list[dict[str, Any]] = []
+            decode_ordinal = 0
+            stalled_steps = 0
+            capacity_exceeded = False
+            capacity_limited = False
+            max_observed_active_blocks = 0
+            if motivation_diagnostic:
+                reset_raw = core.collective_rpc(
+                    "get_uvm_dynamic_expert_heat", args=(True,)
+                )
+                require(
+                    len(reset_raw) == 1
+                    and isinstance(reset_raw[0], dict)
+                    and reset_raw[0].get("ok") is True,
+                    f"{label}: initial heat reset failed: {reset_raw!r}",
+                )
             while llm.llm_engine.has_unfinished_requests():
+                require(len(step_ms) < 1024, f"{label}: exceeded scheduler-step guard")
                 torch.cuda.synchronize()
                 graph_before_step = graph_tracker.snapshot()
                 step_started = time.perf_counter()
@@ -540,11 +731,122 @@ def main() -> int:
                     graph_tracker.delta(graph_before_step, graph_tracker.snapshot())
                 )
                 final_outputs.extend(output for output in outputs if output.finished)
+                current_schedule = schedule_records[-1]
+                if (
+                    measurement_scope == "partition_motivation"
+                    and workload == "motivation_long"
+                    and int(current_schedule["phase_epoch_request_count"]) < batch_size
+                ):
+                    request_ids = [
+                        str(request.request_id)
+                        for request in list(scheduler.running) + list(scheduler.waiting)
+                    ]
+                    require(bool(request_ids), f"{label}: limited without request IDs")
+                    llm.llm_engine.abort_request(request_ids)
+                    capacity_limited = int(current_schedule["running_after"]) > 0
+                    capacity_exceeded = not capacity_limited
+                    break
+                strict_decode_step = bool(
+                    current_schedule["num_scheduled_tokens"]
+                    and not current_schedule["new_request_ids"]
+                    and all(
+                        int(value) == 1
+                        for value in current_schedule["num_scheduled_tokens"].values()
+                    )
+                )
+                if strict_decode_step:
+                    decode_ordinal += 1
+                    if (
+                        measurement_scope == "partition_motivation"
+                        and decode_ordinal >= MOTIVATION_DECODE_WARMUP_STEPS
+                        and (decode_ordinal - MOTIVATION_DECODE_WARMUP_STEPS) % 16 == 0
+                    ):
+                        kv_now = queue_snapshot(core)
+                        max_observed_active_blocks = max(
+                            max_observed_active_blocks,
+                            int(kv_now.get("active_blocks") or 0),
+                        )
+                    if motivation_diagnostic:
+                        if decode_ordinal == MOTIVATION_DECODE_WARMUP_STEPS:
+                            reset_raw = core.collective_rpc(
+                                "get_uvm_dynamic_expert_heat", args=(True,)
+                            )
+                            require(
+                                len(reset_raw) == 1
+                                and isinstance(reset_raw[0], dict)
+                                and reset_raw[0].get("ok") is True,
+                                f"{label}: warmup heat reset failed",
+                            )
+                        elif (
+                            MOTIVATION_DECODE_WARMUP_STEPS
+                            < decode_ordinal
+                            <= MOTIVATION_DECODE_WARMUP_STEPS
+                            + MOTIVATION_DECODE_MEASURED_STEPS
+                        ):
+                            route_steps.append(
+                                motivation_heat_metrics(
+                                    core.collective_rpc(
+                                        "get_uvm_dynamic_expert_heat", args=(True,)
+                                    )
+                                )
+                            )
+                if (
+                    int(current_schedule["total_num_scheduled_tokens"]) == 0
+                    and int(current_schedule["running_after"]) == 0
+                    and int(current_schedule["waiting_after"]) > 0
+                ):
+                    stalled_steps += 1
+                else:
+                    stalled_steps = 0
+                if measurement_scope == "partition_motivation" and stalled_steps >= 3:
+                    request_ids = [
+                        str(request.request_id)
+                        for request in list(scheduler.running) + list(scheduler.waiting)
+                    ]
+                    require(bool(request_ids), f"{label}: stalled without request IDs")
+                    llm.llm_engine.abort_request(request_ids)
+                    capacity_exceeded = True
+                    break
             wall_ms = (time.perf_counter() - started) * 1000.0
             graph_after_batch = graph_tracker.snapshot()
             phase_after = phase_state()
             schedules = schedule_records[schedule_cursor:]
             require(len(schedules) == len(step_ms), f"{label}: schedule count differs")
+            required_kv_blocks = batch_size * math.ceil(
+                (int(selected[0]["prompt_tokens"]) + output_tokens)
+                / int(runtime["kv_block_tokens"])
+            )
+            if capacity_exceeded or capacity_limited:
+                return {
+                    "label": label,
+                    "workload": workload,
+                    "role": role,
+                    "repeat_index": repeat_index,
+                    "status": (
+                        "kv_capacity_limited"
+                        if capacity_limited
+                        else "kv_capacity_exceeded"
+                    ),
+                    "batch_size": batch_size,
+                    "prompt_tokens_per_request": int(selected[0]["prompt_tokens"]),
+                    "prompt_sha256": [str(item["prompt_sha256"]) for item in selected],
+                    "output_tokens_per_request": output_tokens,
+                    "required_kv_blocks": required_kv_blocks,
+                    "required_kv_gib": (
+                        required_kv_blocks * int(runtime["kv_block_bytes"]) / 2**30
+                    ),
+                    "wall_ms_before_capacity_classification": wall_ms,
+                    "max_scheduler_running_requests": max(
+                        int(item["running_after"]) for item in schedules
+                    ),
+                    "max_scheduler_waiting_requests": max(
+                        int(item["waiting_after"]) for item in schedules
+                    ),
+                    "max_observed_active_blocks": max_observed_active_blocks,
+                    "schedule_step_count": len(schedules),
+                    "phase_before": phase_before,
+                    "phase_after": phase_after,
+                }
             require(
                 all(not item["preempted_request_ids"] for item in schedules),
                 f"{label}: preemption observed",
@@ -574,6 +876,24 @@ def main() -> int:
             prefill_values = [step_ms[index] for index in prefill_indices]
             decode_values = [step_ms[index] for index in decode_indices]
             require(prefill_values and decode_values, f"{label}: phase classification empty")
+            steady_decode_indices = decode_indices[
+                MOTIVATION_DECODE_WARMUP_STEPS:
+            ]
+            steady_decode_values = [step_ms[index] for index in steady_decode_indices]
+            steady_decode_tokens = sum(
+                int(schedules[index]["total_num_scheduled_tokens"])
+                for index in steady_decode_indices
+            )
+            if measurement_scope == "partition_motivation":
+                require(
+                    len(steady_decode_values) >= MOTIVATION_DECODE_MEASURED_STEPS,
+                    f"{label}: insufficient post-warmup Decode steps",
+                )
+                require(
+                    not motivation_diagnostic
+                    or len(route_steps) == MOTIVATION_DECODE_MEASURED_STEPS,
+                    f"{label}: diagnostic route-step count differs",
+                )
             if full_separate_graph:
                 require(
                     len(graph_step_deltas) == len(step_ms)
@@ -600,14 +920,52 @@ def main() -> int:
                     f"{label}: no P/D topology transition was recorded",
                 )
             request_timings = phase.request_timing_summaries(records)
+            max_running = max(int(item["running_after"]) for item in schedules)
+            route_metrics = None
+            if route_steps:
+                route_metrics = {
+                    "sampled_decode_steps": len(route_steps),
+                    "unique_active_experts_per_layer_step": distribution(
+                        [
+                            float(item["unique_active_experts_per_layer"])
+                            for item in route_steps
+                        ]
+                    ),
+                    "resident_hit_rate": distribution(
+                        [float(item["resident_hit_rate"]) for item in route_steps]
+                    ),
+                    "logical_remote_bytes_per_step": distribution(
+                        [float(item["logical_remote_bytes"]) for item in route_steps]
+                    ),
+                    "total_assignments_per_step": distribution(
+                        [float(item["total_assignments"]) for item in route_steps]
+                    ),
+                    "route_sha256": sha256_json(
+                        [str(item["route_sha256"]) for item in route_steps]
+                    ),
+                }
             return {
                 "label": label,
                 "workload": workload,
                 "role": role,
                 "repeat_index": repeat_index,
+                "status": (
+                    "ok" if max_running == batch_size else "kv_capacity_limited"
+                ),
                 "batch_size": batch_size,
                 "prompt_tokens_per_request": int(selected[0]["prompt_tokens"]),
+                "prompt_sha256": [str(item["prompt_sha256"]) for item in selected],
                 "output_tokens_per_request": output_tokens,
+                "required_kv_blocks": required_kv_blocks,
+                "required_kv_gib": (
+                    required_kv_blocks * int(runtime["kv_block_bytes"]) / 2**30
+                ),
+                "max_observed_active_blocks": max_observed_active_blocks,
+                "max_observed_active_kv_gib": (
+                    max_observed_active_blocks
+                    * int(runtime["kv_block_bytes"])
+                    / 2**30
+                ),
                 "wall_ms": wall_ms,
                 "request_throughput_per_second": batch_size * 1000.0 / wall_ms,
                 "output_token_throughput_per_second": (
@@ -617,9 +975,13 @@ def main() -> int:
                 "prefill_step_count": len(prefill_values),
                 "decode_step_ms": distribution(decode_values),
                 "steady_decode_last16_ms": distribution(decode_values[-16:]),
-                "max_scheduler_running_requests": max(
-                    int(item["running_after"]) for item in schedules
+                "steady_decode_after8_ms": distribution(steady_decode_values),
+                "steady_decode_scheduled_tokens": steady_decode_tokens,
+                "steady_decode_output_tokens_per_second": (
+                    steady_decode_tokens * 1000.0 / sum(steady_decode_values)
                 ),
+                "route_metrics": route_metrics,
+                "max_scheduler_running_requests": max_running,
                 "max_scheduler_waiting_requests": max(
                     int(item["waiting_after"]) for item in schedules
                 ),
@@ -843,7 +1205,165 @@ def main() -> int:
                 }
             )
 
-        if measurement_scope == "short_b128_abba":
+        def measure_rag_pressure_segment(
+            *, label: str, tier_name: str, pressure: str, batch_size: int
+        ) -> None:
+            before = {
+                "kv": queue_snapshot(core),
+                "plan": plan_snapshot(utils),
+                "graph_class": None,
+            }
+            tier = tiers[tier_name]
+            require(
+                int(before["kv"]["current_target_blocks"])
+                == int(tier["target_blocks"]),
+                f"{label}: wrong target",
+            )
+            require(
+                before["plan"]["active_plan_class"] == tier["plan_class"],
+                f"{label}: wrong Plan Class",
+            )
+            warmup = run_batch(
+                label=label,
+                workload="rag",
+                batch_size=batch_size,
+                output_tokens=HIGH_OUTPUT_TOKENS,
+                role=f"warmup_pressure_{pressure}",
+                repeat_index=0,
+            )
+            measured = [
+                run_batch(
+                    label=label,
+                    workload="rag",
+                    batch_size=batch_size,
+                    output_tokens=HIGH_OUTPUT_TOKENS,
+                    role=f"measured_pressure_{pressure}",
+                    repeat_index=repeat,
+                )
+                for repeat in range(RAG_PRESSURE_REPEATS)
+            ]
+            after = {
+                "kv": queue_snapshot(core),
+                "plan": plan_snapshot(utils),
+                "graph_class": None,
+            }
+            require(
+                before["kv"]["current_target_blocks"]
+                == after["kv"]["current_target_blocks"],
+                f"{label}: KV target changed during measurement",
+            )
+            require(
+                before["plan"]["active_plan_class"]
+                == after["plan"]["active_plan_class"],
+                f"{label}: Plan Class changed during measurement",
+            )
+            result["segments"].append(
+                {
+                    "label": label,
+                    "tier": tier_name,
+                    "pressure": pressure,
+                    "warmups_excluded": [warmup],
+                    "measurements": measured,
+                    "audit_before": before,
+                    "audit_after": after,
+                }
+            )
+
+        def measure_partition_motivation_segment(
+            *, label: str, tier_name: str, workload_name: str
+        ) -> None:
+            before = {
+                "kv": queue_snapshot(core),
+                "plan": plan_snapshot(utils),
+                "graph_class": None,
+            }
+            tier = tiers[tier_name]
+            require(
+                int(before["kv"]["current_target_blocks"])
+                == int(tier["target_blocks"]),
+                f"{label}: wrong fixed KV target",
+            )
+            require(
+                before["plan"]["active_plan_class"] == tier["plan_class"],
+                f"{label}: wrong fixed Plan Class",
+            )
+            if workload_name == "long_c2":
+                workload = "motivation_long"
+                batch_size = MOTIVATION_LONG_BATCH
+                output_tokens = MOTIVATION_LONG_OUTPUT_TOKENS
+            else:
+                workload = "short"
+                batch_size = MOTIVATION_SHORT_BATCH
+                output_tokens = MOTIVATION_SHORT_OUTPUT_TOKENS
+            measurement = run_batch(
+                label=label,
+                workload=workload,
+                batch_size=batch_size,
+                output_tokens=output_tokens,
+                role=("diagnostic" if motivation_diagnostic else "measured"),
+                repeat_index=args.repeat_index,
+            )
+            after = {
+                "kv": queue_snapshot(core),
+                "plan": plan_snapshot(utils),
+                "graph_class": None,
+            }
+            require(
+                int(after["kv"]["current_target_blocks"])
+                == int(tier["target_blocks"]),
+                f"{label}: fixed KV target changed",
+            )
+            require(
+                after["plan"]["active_plan_class"] == tier["plan_class"],
+                f"{label}: fixed Plan Class changed",
+            )
+            result["segments"].append(
+                {
+                    "label": label,
+                    "tier": tier_name,
+                    "workload": workload_name,
+                    "diagnostic": motivation_diagnostic,
+                    "warmup_decode_steps_excluded": MOTIVATION_DECODE_WARMUP_STEPS,
+                    "measurement": measurement,
+                    "audit_before": before,
+                    "audit_after": after,
+                }
+            )
+
+        if measurement_scope == "partition_motivation":
+            tier_name = args.arm.removeprefix("fixed_")
+            apply_tier_path(tier_name, "fixed_initial")
+            measure_partition_motivation_segment(
+                label=f"fixed_{tier_name}_{motivation_workload}",
+                tier_name=tier_name,
+                workload_name=motivation_workload,
+            )
+        elif measurement_scope in {"rag_pressure_matrix", "rag_concurrency_sweep"}:
+            pressure_points = (
+                RAG_PRESSURE_POINTS
+                if measurement_scope == "rag_pressure_matrix"
+                else RAG_SWEEP_POINTS
+            )
+            if args.arm == "roundtrip":
+                for pressure, batch_size, tier_name in pressure_points:
+                    apply_tier_path(tier_name, f"adaptive_{pressure}_apply")
+                    measure_rag_pressure_segment(
+                        label=f"adaptive_{tier_name}_rag_b{batch_size}",
+                        tier_name=tier_name,
+                        pressure=pressure,
+                        batch_size=batch_size,
+                    )
+            else:
+                tier_name = args.arm.removeprefix("fixed_")
+                apply_tier_path(tier_name, "fixed_initial")
+                for pressure, batch_size, _ in pressure_points:
+                    measure_rag_pressure_segment(
+                        label=f"fixed_{tier_name}_rag_b{batch_size}",
+                        tier_name=tier_name,
+                        pressure=pressure,
+                        batch_size=batch_size,
+                    )
+        elif measurement_scope == "short_b128_abba":
             require(args.arm == "roundtrip", "B128 ABBA requires roundtrip arm")
             for label, tier_name in (
                 ("a1_k2", "k2"),

@@ -98,6 +98,7 @@ def validate_batched_transition(
     *,
     required: bool,
     transition_mode: str = "grouped",
+    expected_grouped_transactions: int = 1,
 ) -> None:
     if not required:
         return
@@ -107,7 +108,9 @@ def validate_batched_transition(
     require(transition.get("batch_count_valid") is True, f"{label}: invalid batch count")
     require(transition.get("ioctl_calls") == 1, f"{label}: transition ioctl count")
     require(processed == 4_608, f"{label}: transition consumer count")
-    expected_transactions = 4_608 if transition_mode == "sequential" else 4
+    expected_transactions = (
+        4_608 if transition_mode == "sequential" else expected_grouped_transactions
+    )
     require(
         batches == expected_transactions,
         f"{label}: expected {expected_transactions} {transition_mode} transactions, got {batches}",
@@ -125,6 +128,25 @@ def validate_batched_transition(
             f"{label}: unexpected transition mode {requested_mode!r}",
         )
     require(int(transition.get("tlb_invalidate_count", 0)) > 0, f"{label}: no PTE/TLB work")
+
+
+def validate_prebuild_certificate(
+    transition: dict[str, Any], label: str, *, enabled: bool
+) -> None:
+    expected_blocks = 1_152 if enabled else 0
+    require(
+        transition.get("dual_view_block_count") == expected_blocks,
+        f"{label}: dual-view block count",
+    )
+    require(
+        transition.get("dual_view_full_coverage") is enabled,
+        f"{label}: dual-view coverage certificate",
+    )
+    if enabled:
+        require(
+            transition.get("tlb_invalidate_count") == 18,
+            f"{label}: expected 18 aggregated PDE/TLB batches",
+        )
 
 
 def validate_capture(result: dict[str, Any], label: str, vas: list[int]) -> None:
@@ -212,6 +234,9 @@ def validate_cutover(
     *,
     require_park_batch: bool,
     transition_mode: str,
+    expected_grouped_transactions: int,
+    expected_remote_map_operation: str,
+    prebuild_enabled: bool,
 ) -> None:
     prefill = model_diag(result, "after_prefill")
     after = model_diag(result, "after_first_decode")
@@ -273,6 +298,10 @@ def validate_cutover(
     require(tuple(cutover.get("parameter_vas_before", ())) == tuple(vas), f"{label}: cutover VAs before")
     require(tuple(cutover.get("parameter_vas_after", ())) == tuple(vas), f"{label}: cutover VAs after")
     require(cutover.get("destroy") is None, f"{label}: cmd99 ran during cutover")
+    require(
+        cutover.get("remote_map_operation") == expected_remote_map_operation,
+        f"{label}: expected remote-map operation {expected_remote_map_operation}",
+    )
     parked = cutover.get("park", {})
     require(parked.get("ok") is True and parked.get("parked") is True, f"{label}: park")
     require(parked.get("processed_alias_count") == 4_608, f"{label}: parked consumers")
@@ -284,6 +313,10 @@ def validate_cutover(
         f"{label}: initial park",
         required=require_park_batch,
         transition_mode=transition_mode,
+        expected_grouped_transactions=expected_grouped_transactions,
+    )
+    validate_prebuild_certificate(
+        parked, f"{label}: initial park", enabled=prebuild_enabled
     )
     remote_map = cutover.get("remote_map", {})
     require(remote_map.get("ok") is True and remote_map.get("requested_bytes") == LOGICAL_BYTES, f"{label}: remote map")
@@ -300,6 +333,9 @@ def validate_roundtrip(
     *,
     require_park_batch: bool,
     transition_mode: str,
+    expected_grouped_transactions: int,
+    expected_remote_map_operation: str,
+    prebuild_enabled: bool,
 ) -> dict[str, float]:
     roundtrip = result.get("steps", {}).get("park_resume_roundtrip")
     require(isinstance(roundtrip, dict), f"{label}: roundtrip absent")
@@ -332,17 +368,29 @@ def validate_roundtrip(
         f"{label}: resume",
         required=require_park_batch,
         transition_mode=transition_mode,
+        expected_grouped_transactions=expected_grouped_transactions,
+    )
+    validate_prebuild_certificate(
+        resume_ioctl, f"{label}: resume", enabled=prebuild_enabled
     )
     repark_events = roundtrip.get("repark_transitions", [])
     require(isinstance(repark_events, list) and len(repark_events) == 1, f"{label}: repark transition count")
     repark = repark_events[0]
     require(repark.get("post_state") == "remote_parked", f"{label}: repark transition")
+    require(
+        repark.get("remote_map_operation") == expected_remote_map_operation,
+        f"{label}: repark remote-map operation",
+    )
     require(repark.get("park", {}).get("processed_alias_count") == 4_608, f"{label}: repark consumers")
     validate_batched_transition(
         repark.get("park", {}),
         f"{label}: repark",
         required=require_park_batch,
         transition_mode=transition_mode,
+        expected_grouped_transactions=expected_grouped_transactions,
+    )
+    validate_prebuild_certificate(
+        repark.get("park", {}), f"{label}: repark", enabled=prebuild_enabled
     )
     before_counter = roundtrip.get("compilation_counter_before", {})
     after_counter = roundtrip.get("compilation_counter_after", {})
@@ -381,6 +429,9 @@ def validate_case(
     *,
     require_park_batch: bool = False,
     transition_mode: str = "grouped",
+    expected_grouped_transactions: int = 1,
+    expected_remote_map_operation: str = "prebuilt_full_dual_view",
+    prebuild_enabled: bool = True,
 ) -> dict[str, Any]:
     label = case_dir.name
     result = load_json(case_dir / "result.json")
@@ -413,6 +464,9 @@ def validate_case(
         vas,
         require_park_batch=require_park_batch,
         transition_mode=transition_mode,
+        expected_grouped_transactions=expected_grouped_transactions,
+        expected_remote_map_operation=expected_remote_map_operation,
+        prebuild_enabled=prebuild_enabled,
     )
     roundtrip_timing = validate_roundtrip(
         result,
@@ -420,6 +474,9 @@ def validate_case(
         vas,
         require_park_batch=require_park_batch,
         transition_mode=transition_mode,
+        expected_grouped_transactions=expected_grouped_transactions,
+        expected_remote_map_operation=expected_remote_map_operation,
+        prebuild_enabled=prebuild_enabled,
     )
     validate_shutdown(result, label)
     kernel_log = (case_dir / "kernel.since.log").read_text(errors="replace")
@@ -509,6 +566,17 @@ def main() -> int:
         transition_mode in ("grouped", "sequential"),
         "run config transition mode",
     )
+    module_config = load_json(root / "module.custom.json")
+    dual_view_enabled = module_config.get("static_alias_dual_view_enable") == 1
+    require(
+        module_config.get("static_alias_dual_view_require_full")
+        == (1 if dual_view_enabled else 0),
+        "module dual-view guard differs from mode",
+    )
+    expected_grouped_transactions = 1
+    expected_remote_map_operation = (
+        "prebuilt_full_dual_view" if dual_view_enabled else "audited_range_install"
+    )
     status = root / "execution_status.tsv"
     require(status.is_file(), "execution_status.tsv absent")
     rows = [line.split("\t") for line in status.read_text().splitlines()[1:] if line]
@@ -520,6 +588,9 @@ def main() -> int:
             path,
             require_park_batch=require_park_batch,
             transition_mode=transition_mode,
+            expected_grouped_transactions=expected_grouped_transactions,
+            expected_remote_map_operation=expected_remote_map_operation,
+            prebuild_enabled=dual_view_enabled,
         )
         for path in cases
     ]
@@ -532,6 +603,11 @@ def main() -> int:
         "status": "ok",
         "run_root": str(root),
         "run_config": run_config,
+        "page_table_prebuild": {
+            "enabled": dual_view_enabled,
+            "expected_grouped_transactions": expected_grouped_transactions,
+            "expected_remote_map_operation": expected_remote_map_operation,
+        },
         "case_count": len(samples),
         "samples": samples,
         "aggregate": aggregate(samples),

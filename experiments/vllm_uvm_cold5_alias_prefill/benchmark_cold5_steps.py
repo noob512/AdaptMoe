@@ -93,10 +93,27 @@ def validate_graph_contract(result: dict[str, Any], arm: str) -> dict[str, int]:
             int(delta.get("full_replay", 0)) == int(expected_graph),
             f"prefill Graph replay differs for arm {arm}: {delta}",
         )
+    decode_deltas = [
+        step.get("graph_wrapper_delta", {})
+        for cycle in result.get("cycles", [])
+        if isinstance(cycle, dict)
+        for step in cycle.get("measured_decode_steps", [])
+        if isinstance(step, dict)
+    ]
+    require(decode_deltas, "no measured decode steps were recorded")
+    for delta in decode_deltas:
+        require(
+            int(delta.get("full_replay", 0)) == int(expected_graph),
+            f"decode Graph replay differs for arm {arm}: {delta}",
+        )
     return {
         "prefill_step_count": len(prefill_deltas),
         "prefill_full_replay_count": sum(
             int(delta.get("full_replay", 0)) for delta in prefill_deltas
+        ),
+        "decode_step_count": len(decode_deltas),
+        "decode_full_replay_count": sum(
+            int(delta.get("full_replay", 0)) for delta in decode_deltas
         ),
     }
 
@@ -211,9 +228,15 @@ def validate_alias_contract(
     sessions = driver.get("sessions", [])
     require(len(sessions) == 1 and sessions[0].get("sealed") is True, "driver session")
 
+    copy_trace_enabled = os.environ.get("VLLM_CPU_OFFLOAD_COPY_TRACE") == "1"
     parameter_records = [
         item for item in records if item.get("event") == "cpu_offload_parameter"
     ]
+    forward_records = [
+        item for item in records if item.get("event") == "cpu_offload_copy_forward"
+    ]
+    # Parameter records are one-time initialization certificates and remain
+    # enabled when per-forward copy tracing is disabled.
     require(len(parameter_records) == PARAMETER_COUNT, "manifest Parameter count differs")
     require(
         sum(int(item.get("bytes", 0)) for item in parameter_records) == SELECTED_BYTES,
@@ -228,22 +251,22 @@ def validate_alias_contract(
         all(len(item.get("graph_static_alias_expert_ids") or []) == 5 for item in parameter_records),
         "manifest expert selection differs",
     )
-    forward_records = [
-        item for item in records if item.get("event") == "cpu_offload_copy_forward"
-    ]
-    require(forward_records, "copy-forward trace absent")
-    require(
-        all(int(item.get("copy_bytes", 0)) == LAYER_COPY_BYTES for item in forward_records),
-        "one layer copied bytes outside its five cold experts",
-    )
-    require(
-        all(
-            int(item.get("graph_static_alias_actual_h2d_bytes", 0))
-            == LAYER_COPY_BYTES
-            for item in forward_records
-        ),
-        "one alias forward submitted an unexpected H2D size",
-    )
+    if copy_trace_enabled:
+        require(forward_records, "copy-forward trace absent")
+        require(
+            all(int(item.get("copy_bytes", 0)) == LAYER_COPY_BYTES for item in forward_records),
+            "one layer copied bytes outside its five cold experts",
+        )
+        require(
+            all(
+                int(item.get("graph_static_alias_actual_h2d_bytes", 0))
+                == LAYER_COPY_BYTES
+                for item in forward_records
+            ),
+            "one alias forward submitted an unexpected H2D size",
+        )
+    else:
+        require(not forward_records, "forward trace present with copy trace disabled")
 
     snapshots = collect_va_snapshots(result)
     fingerprints = [tuple(item["vas"]) for item in snapshots]
@@ -253,6 +276,7 @@ def validate_alias_contract(
     return {
         "parameter_va_snapshots": snapshots,
         "parameter_va_fingerprint": list(fingerprints[0]),
+        "copy_trace_enabled": copy_trace_enabled,
         "forward_trace_count": len(forward_records),
     }
 

@@ -57,11 +57,13 @@ write_run_config() {
     "${KV_CACHE_BYTES}" "${SLOT_BUDGET_BYTES}" "${STOCK_UVM}" \
     "${STOCK_SRCVERSION}" "${STOCK_SHA256}" "${CUSTOM_UVM}" \
     "${CUSTOM_SRCVERSION}" "${CUSTOM_SHA256}" "${WARMUP_DECODE_STEPS}" \
-    "${MEASURED_DECODE_STEPS}" "${TRANSITION_MODE}" <<'PY'
+    "${MEASURED_DECODE_STEPS}" "${TRANSITION_MODE}" \
+    "${STATIC_ALIAS_DUAL_VIEW_ENABLE}" \
+    "${STATIC_ALIAS_DUAL_VIEW_REQUIRE_FULL}" <<'PY'
 import json, os, sys
 (path, mode, repeats, model, fixture, kv, budget, stock_path, stock_src,
  stock_sha, custom_path, custom_src, custom_sha, warmup, measured,
- transition_mode) = sys.argv[1:]
+ transition_mode, dual_view_enable, dual_view_require_full) = sys.argv[1:]
 payload = {
     "schema": "vllm_uvm_dual_topology_graph_park_resume_run_v3",
     "mode": mode,
@@ -74,6 +76,8 @@ payload = {
     "park_resume": True,
     "park_batch_required": True,
     "transition_mode": transition_mode,
+    "static_alias_dual_view_enable": int(dual_view_enable),
+    "static_alias_dual_view_require_full": int(dual_view_require_full),
     "roundtrip_cycles": 2,
     "attention_backend": "TRITON_ATTN",
     "cudagraph_mode": "FULL_SEPARATE",

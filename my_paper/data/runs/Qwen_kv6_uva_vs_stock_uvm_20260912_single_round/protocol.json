@@ -1,0 +1,44 @@
+{
+  "schema": "qwen_kv6_uva_vs_stock_uvm_v1",
+  "repeats": 1,
+  "arms": [
+    "native_uva_6g",
+    "stock_uvm_demand"
+  ],
+  "model": "Qwen3-30B-A3B FP8",
+  "workloads": [
+    "short_dialogue",
+    "ordinary_chat",
+    "medium_context",
+    "rag_summary",
+    "long_generation"
+  ],
+  "concurrencies": [
+    1,
+    16
+  ],
+  "mode_filter": "native_uva_6g,stock_uvm_demand",
+  "workload_filter": "short_dialogue,ordinary_chat,medium_context,rag_summary,long_generation",
+  "concurrency_filter": "1,16",
+  "kv_cache_bytes": 6442450944,
+  "kv_cache_gib": 6,
+  "transport": "none",
+  "execution": "eager direct batch",
+  "attention_backend": "TRITON_ATTN",
+  "warmup_requests": 3,
+  "warmup_output_tokens": 8,
+  "seed": 20260823,
+  "uva": {
+    "backend": "pinned UVA",
+    "cpu_offload_gb": 6
+  },
+  "uvm": {
+    "allocation": "cudaMallocManaged",
+    "cpu_offload_gb": 0,
+    "advice": false,
+    "prefetch": false,
+    "policy": false,
+    "stock_srcversion": "85A79790636BBD99BA3E43B"
+  },
+  "runner": "/home/ubuntu/nvidia-uvm-gpu/experiments/eurosys_moe_offload_evaluation/direct_batch_c16_vllm_runner.py"
+}

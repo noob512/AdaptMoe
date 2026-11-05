@@ -45,13 +45,37 @@ def test_normalized_graph_entry_contract():
 def test_batched_transition_certificate():
     transition = {
         "processed_alias_count": 4_608,
-        "transition_batch_count": 4,
+        "transition_batch_count": 1,
         "batch_count_reported": True,
         "batch_count_valid": True,
         "ioctl_calls": 1,
         "tlb_invalidate_count": 1_152,
     }
     verify.validate_batched_transition(transition, "case", required=True)
+
+
+def test_prebuilt_dual_view_certificate():
+    verify.validate_prebuild_certificate(
+        {
+            "dual_view_block_count": 1_152,
+            "dual_view_full_coverage": True,
+            "tlb_invalidate_count": 18,
+        },
+        "case",
+        enabled=True,
+    )
+
+
+def test_non_prebuilt_dual_view_certificate():
+    verify.validate_prebuild_certificate(
+        {
+            "dual_view_block_count": 0,
+            "dual_view_full_coverage": False,
+            "tlb_invalidate_count": 1_152,
+        },
+        "case",
+        enabled=False,
+    )
 
 
 def test_batched_transition_certificate_rejects_missing_batches():
@@ -65,6 +89,24 @@ def test_batched_transition_certificate_rejects_missing_batches():
     }
     with pytest.raises(verify.ContractError, match="batch count absent"):
         verify.validate_batched_transition(transition, "case", required=True)
+
+
+def test_non_prebuilt_grouped_transition_certificate():
+    transition = {
+        "processed_alias_count": 4_608,
+        "transition_batch_count": 1,
+        "transition_mode": "grouped",
+        "batch_count_reported": True,
+        "batch_count_valid": True,
+        "ioctl_calls": 1,
+        "tlb_invalidate_count": 1_152,
+    }
+    verify.validate_batched_transition(
+        transition,
+        "case",
+        required=True,
+        expected_grouped_transactions=1,
+    )
 
 
 def test_sequential_transition_certificate():

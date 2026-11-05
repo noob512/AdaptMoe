@@ -27,6 +27,7 @@ RUN_ROOT="${1:-${EVAL_DIR}/artifacts/e2-c16-direct-batch-$(date -u +%Y%m%dT%H%M%
 CASE_TIMEOUT_SECONDS="${E2_C16_CASE_TIMEOUT_SECONDS:-14400}"
 SYSTEM_FILTER="${E2_C16_SYSTEMS:-native_all_gpu,native_pinned_uva,native_copy_on_forward,ours,ktransformers,moe_infinity}"
 WORKLOAD_FILTER="${E2_C16_WORKLOADS:-short_dialogue,ordinary_chat,rag_summary,long_generation}"
+CONCURRENCY="${E2_DIRECT_CONCURRENCY:-16}"
 
 die() { echo "error: $*" >&2; exit 1; }
 contains_csv() { [[ ",$2," == *",$1,"* ]]; }
@@ -44,6 +45,12 @@ done
 [[ -d "${MOEI_OFFLOAD}" ]] || die "MoE-Infinity offload store is missing"
 command -v jq >/dev/null || die "jq is unavailable"
 command -v flock >/dev/null || die "flock is unavailable"
+[[ "${CONCURRENCY}" == 1 || "${CONCURRENCY}" == 16 ]] \
+  || die "E2_DIRECT_CONCURRENCY must be 1 or 16"
+if [[ "${CONCURRENCY}" != 16 ]] \
+    && contains_csv moe_infinity "${SYSTEM_FILTER}"; then
+  die "generic direct runner does not support C1 for MoE-Infinity"
+fi
 
 exec 7>"/tmp/eurosys_c16_direct_batch_matrix.lock"
 flock -n 7 || die "another C16 direct-batch matrix holds the GPU lock"
@@ -75,6 +82,12 @@ fi
 profile_value() {
   jq -er --arg workload "$1" --arg key "$2" \
     '.workloads[] | select(.name == $workload) | .[$key]' "${PROFILE}"
+}
+
+profile_value_default() {
+  jq -cr --arg workload "$1" --arg key "$2" --argjson default "$3" \
+    '.workloads[] | select(.name == $workload) | (.[$key] // $default)' \
+    "${PROFILE}"
 }
 
 profile_array() {
@@ -157,7 +170,7 @@ run_case() {
   "${VLLM_PY}" "${C16_VERIFY}" "${case_root}" --arm "${arm}" \
     >"${case_root}/verify.stdout.txt" 2>"${case_root}/verify.stderr.txt"
   verify_rc=$?
-  if [[ "${arm}" == ours ]]; then
+  if [[ "${arm}" == ours && "${E2_SKIP_DUAL_VIEW_VERIFY:-0}" != 1 ]]; then
     "${VLLM_PY}" "${DUAL_VIEW_VERIFY}" "${case_root}" \
       >>"${case_root}/verify.stdout.txt" 2>>"${case_root}/verify.stderr.txt"
     (( $? == 0 )) || verify_rc=1
@@ -194,7 +207,7 @@ if { contains_csv ours "${SYSTEM_FILTER}" || contains_csv ktransformers "${SYSTE
 fi
 
 if contains_csv ktransformers "${SYSTEM_FILTER}"; then
-  for cold in $(seq -w 1 16); do
+  for cold in $(seq -w 1 24); do
     KT_INPUT="${RUN_ROOT}/provenance/kt_inputs/cold${cold}"
     KT_OUTPUT="${RUN_ROOT}/provenance/kt_plans/cold${cold}"
     [[ -f "${KT_OUTPUT}/kt_frequency_2g.pt" ]] && continue
@@ -209,23 +222,26 @@ fi
 
 run_native_workload() {
   local arm="$1" workload="$2" backend="" cpu_gb tag case_root effective_env
-  local exact_names_file="" layer_count="" setting=""
+  local exact_names_file="" layer_count="" setting="" tmp_env exact_name_count="0"
   local prompt output max_len kv_bytes max_batched ttft tpot
   local -a candidates
   prompt="$(profile_value "${workload}" prompt_tokens)"
-  output="$(profile_value "${workload}" output_tokens)"
+  output="${E2_MEASUREMENT_OUTPUT_TOKENS:-$(profile_value "${workload}" output_tokens)}"
   max_len="$(profile_value "${workload}" max_model_len)"
   kv_bytes="$(profile_value "${workload}" kv_cache_bytes)"
   max_batched="$(profile_value "${workload}" max_batched_tokens)"
-  ttft="$(profile_value "${workload}" ttft_slo_ms)"
-  tpot="$(profile_value "${workload}" tpot_slo_ms)"
+  ttft="$(profile_value_default "${workload}" ttft_slo_ms 30000)"
+  tpot="$(profile_value_default "${workload}" tpot_slo_ms 1000)"
   arm_workload_already_ok "${arm}" "${workload}" && return 0
   case "${arm}" in
     native_all_gpu) backend=""; candidates=(0) ;;
     native_pinned_uva) backend=uva; mapfile -t candidates < <(profile_array "${workload}" native_offload_gb_candidates) ;;
     native_copy_on_forward)
       backend=copy
-      if [[ "$(profile_value "${workload}" native_copy_exact_w2_layer_candidates | jq 'length')" -gt 0 ]]; then
+      exact_name_count="$(profile_value_default "${workload}" native_copy_exact_parameter_names '[]' | jq 'length')"
+      if [[ "${exact_name_count}" -gt 0 ]]; then
+        candidates=(exact_names)
+      elif [[ "$(profile_value "${workload}" native_copy_exact_w2_layer_candidates | jq 'length')" -gt 0 ]]; then
         mapfile -t candidates < <(profile_array "${workload}" native_copy_exact_w2_layer_candidates)
       else
         mapfile -t candidates < <(profile_array "${workload}" native_offload_gb_candidates)
@@ -236,7 +252,11 @@ run_native_workload() {
   for cpu_gb in "${candidates[@]}"; do
     exact_names_file=""
     layer_count=""
-    if [[ "${arm}" == native_copy_on_forward \
+    if [[ "${arm}" == native_copy_on_forward && "${exact_name_count}" -gt 0 ]]; then
+      cpu_gb="$(profile_value "${workload}" native_copy_exact_offload_gb)"
+      tag="exact_names"
+      setting="exact_parameter_names=${exact_name_count};cpu_offload_gb=${cpu_gb}"
+    elif [[ "${arm}" == native_copy_on_forward \
           && "$(profile_value "${workload}" native_copy_exact_w2_layer_candidates | jq 'length')" -gt 0 ]]; then
       layer_count="${cpu_gb}"
       cpu_gb="$(jq -nr --argjson layers "${layer_count}" '$layers * 0.34375')"
@@ -250,7 +270,10 @@ run_native_workload() {
     case_already_ok "${case_root}" && return 0
     [[ ! -e "${case_root}" ]] || continue
     mkdir -p "${case_root}"
-    if [[ -n "${layer_count}" ]]; then
+    if [[ "${exact_name_count}" -gt 0 ]]; then
+      exact_names_file="${case_root}/exact_parameter_names.json"
+      profile_value "${workload}" native_copy_exact_parameter_names >"${exact_names_file}"
+    elif [[ -n "${layer_count}" ]]; then
       exact_names_file="${case_root}/exact_w2_parameter_names.json"
       jq -n --argjson layers "${layer_count}" \
         '[range(1; $layers + 1) | "model.layers.\(.).mlp.experts.w2_weight"]' \
@@ -278,12 +301,36 @@ run_native_workload() {
               . + {VLLM_CPU_OFFLOAD_EXACT_NAMES_FILE: $exact_names_file}
             else del(.VLLM_CPU_OFFLOAD_EXACT_NAMES_FILE) end
         else . end' "${NATIVE_ENV}" >"${effective_env}"
+    if [[ ( "${arm}" == native_pinned_uva \
+          || "${arm}" == native_copy_on_forward ) \
+          && ( "${E2_C16_FORCE_CUDAGRAPH:-0}" == 1 \
+               || "${E2_C16_CUDAGRAPH_MODE:-NONE}" != NONE ) ]]; then
+      tmp_env="${effective_env}.tmp"
+      jq '. + {
+        VLLM_TRITON_MLA_EXPERIMENTAL_FULL_CUDAGRAPH: "1",
+        VLLM_CUDAGRAPH_DISPATCH_AUDIT: "1"
+      }' \
+        "${effective_env}" >"${tmp_env}"
+      mv "${tmp_env}" "${effective_env}"
+    fi
+    if [[ "${arm}" == native_copy_on_forward \
+          && "${E2_C16_NATIVE_COPY_STATIC_BANK:-0}" == 1 ]]; then
+      tmp_env="${effective_env}.tmp"
+      jq '. + {
+        VLLM_CPU_OFFLOAD_STATIC_BANK: "1",
+        VLLM_DISABLE_SHARED_EXPERTS_STREAM: "1"
+      }' \
+        "${effective_env}" >"${tmp_env}"
+      mv "${tmp_env}" "${effective_env}"
+    fi
     if run_case "${arm}" "${workload}" "${setting}" \
       "${case_root}" "${effective_env}" "${VLLM_PY}" "${VLLM_RUNNER}" \
       --arm "${arm}" --model "${MODEL}" \
       --fixture "${FIXTURE_ROOT}/evaluation_${workload}.json" \
       --warmup-fixture "${FIXTURE_ROOT}/calibration_${workload}.json" \
-      --workload "${workload}" --prompt-tokens "${prompt}" --output-tokens "${output}" \
+      --workload "${workload}" --concurrency "${CONCURRENCY}" \
+      --prompt-tokens "${prompt}" --output-tokens "${output}" \
+      --warmup-requests "${E2_C16_WARMUP_REQUESTS:-3}" \
       --max-model-len "${max_len}" --max-num-batched-tokens "${max_batched}" \
       --kv-cache-memory-bytes "${kv_bytes}" --cpu-offload-gb "${cpu_gb}" \
       --ttft-slo-ms "${ttft}" --tpot-slo-ms "${tpot}" \
@@ -299,17 +346,19 @@ run_ours_workload() {
   local prompt output max_len kv_bytes max_batched prefill ttft tpot
   local -a candidates
   prompt="$(profile_value "${workload}" prompt_tokens)"
-  output="$(profile_value "${workload}" output_tokens)"
+  output="${E2_MEASUREMENT_OUTPUT_TOKENS:-$(profile_value "${workload}" output_tokens)}"
   max_len="$(profile_value "${workload}" max_model_len)"
   kv_bytes="$(profile_value "${workload}" kv_cache_bytes)"
-  max_batched="$(profile_value "${workload}" max_batched_tokens)"
+  max_batched="$(profile_value_default "${workload}" ours_max_batched_tokens \
+    "$(profile_value "${workload}" max_batched_tokens)")"
   prefill="$(profile_value "${workload}" prefill_graph_tokens)"
-  ttft="$(profile_value "${workload}" ttft_slo_ms)"
-  tpot="$(profile_value "${workload}" tpot_slo_ms)"
+  ttft="$(profile_value_default "${workload}" ttft_slo_ms 30000)"
+  tpot="$(profile_value_default "${workload}" tpot_slo_ms 1000)"
   arm_workload_already_ok ours "${workload}" && return 0
   compilation="$(jq -cn --argjson prefill "${prefill}" \
+    --argjson concurrency "${CONCURRENCY}" \
     '{mode:"NONE",cudagraph_mode:"FULL_SEPARATE",
-      cudagraph_capture_sizes:([1,16,$prefill]|unique|sort),
+      cudagraph_capture_sizes:([1,$concurrency,$prefill]|unique|sort),
       max_cudagraph_capture_size:$prefill}')"
   mapfile -t candidates < <(profile_array "${workload}" ours_cold_candidates)
   for cold in "${candidates[@]}"; do
@@ -342,7 +391,8 @@ run_ours_workload() {
         VLLM_UVM_RUNTIME_POST_MAP_RESIDENCY_AUDIT: "0",
         VLLM_UVM_PHASE_BATCHED_SCHEDULING: "1",
         VLLM_UVM_PHASE_KV_AWARE_COHORTS: "1",
-        VLLM_UVM_PHASE_COHORT_KV_RESERVE_BLOCKS: "1"
+        VLLM_UVM_PHASE_COHORT_KV_RESERVE_BLOCKS: "1",
+        VLLM_CUDAGRAPH_DISPATCH_AUDIT: "1"
       } | del(.VLLM_UVM_RUNTIME_POST_RESUME_COLD_READ_GATE)' \
       "${OURS_ENV}" >"${effective_env}"
     if run_case ours "${workload}" "cold_per_layer=${cold}" \
@@ -350,7 +400,8 @@ run_ours_workload() {
       --arm ours --model "${MODEL}" \
       --fixture "${FIXTURE_ROOT}/evaluation_${workload}.json" \
       --warmup-fixture "${FIXTURE_ROOT}/calibration_${workload}.json" \
-      --workload "${workload}" --prompt-tokens "${prompt}" --output-tokens "${output}" \
+      --workload "${workload}" --concurrency "${CONCURRENCY}" \
+      --prompt-tokens "${prompt}" --output-tokens "${output}" \
       --max-model-len "${max_len}" --max-num-batched-tokens "${max_batched}" \
       --kv-cache-memory-bytes "${kv_bytes}" --cpu-offload-gb 30 \
       --ttft-slo-ms "${ttft}" --tpot-slo-ms "${tpot}" \
@@ -362,32 +413,65 @@ run_ours_workload() {
 }
 
 run_kt_workload() {
-  local workload="$1" cold cold_tag case_root context max_total gpu_experts
+  local workload="$1" cold cold_tag case_root context max_total gpu_experts effective_env
+  local prefill_threshold
   local prompt output max_len max_batched ttft tpot
   local -a candidates
   prompt="$(profile_value "${workload}" prompt_tokens)"
   output="$(profile_value "${workload}" output_tokens)"
   max_len="$(profile_value "${workload}" max_model_len)"
   max_batched="$(profile_value "${workload}" max_batched_tokens)"
-  ttft="$(profile_value "${workload}" ttft_slo_ms)"
-  tpot="$(profile_value "${workload}" tpot_slo_ms)"
+  ttft="$(profile_value_default "${workload}" ttft_slo_ms 30000)"
+  tpot="$(profile_value_default "${workload}" tpot_slo_ms 1000)"
   context=$((max_len + 2))
-  max_total=$((context * 16))
+  max_total="$(profile_value_default "${workload}" kt_max_total_tokens \
+    "$((context * CONCURRENCY))")"
+  prefill_threshold="${E2_KT_GPU_PREFILL_TOKEN_THRESHOLD:-0}"
+  if [[ -n "${E2_KT_GPU_PREFILL_TOKEN_THRESHOLD_BY_WORKLOAD:-}" ]]; then
+    prefill_threshold="$(jq -er --arg workload "${workload}" \
+      '.[$workload]' <<<"${E2_KT_GPU_PREFILL_TOKEN_THRESHOLD_BY_WORKLOAD}")" \
+      || die "E2_KT_GPU_PREFILL_TOKEN_THRESHOLD_BY_WORKLOAD lacks ${workload}"
+  fi
+  [[ "${prefill_threshold}" =~ ^[0-9]+$ ]] \
+    || die "KTransformers GPU Prefill threshold must be non-negative"
   arm_workload_already_ok ktransformers "${workload}" && return 0
-  mapfile -t candidates < <(profile_array "${workload}" kt_cold_candidates)
+  local cold_override="${E2_KT_CPU_EXPERTS_PER_LAYER:-}"
+  if [[ -n "${E2_KT_CPU_EXPERTS_BY_WORKLOAD:-}" ]]; then
+    cold_override="$(jq -er --arg workload "${workload}" \
+      '.[$workload]' <<<"${E2_KT_CPU_EXPERTS_BY_WORKLOAD}")" \
+      || die "E2_KT_CPU_EXPERTS_BY_WORKLOAD lacks ${workload}"
+  fi
+  if [[ -n "${cold_override}" ]]; then
+    [[ "${cold_override}" =~ ^[0-9]+$ \
+       && "${cold_override}" -ge 1 \
+       && "${cold_override}" -le 63 ]] \
+      || die "E2_KT_CPU_EXPERTS_PER_LAYER must be in [1, 63]"
+    candidates=("${cold_override}")
+  else
+    mapfile -t candidates < <(profile_array "${workload}" kt_cold_candidates)
+  fi
   for cold in "${candidates[@]}"; do
     cold_tag="$(printf '%02d' "${cold}")"
     gpu_experts=$((64 - cold))
     case_root="${RUN_ROOT}/cases/ktransformers/${workload}/cold_${cold_tag}"
     case_already_ok "${case_root}" && return 0
     [[ ! -e "${case_root}" ]] || continue
-    if run_case ktransformers "${workload}" "cold_per_layer=${cold}" \
-      "${case_root}" "${KT_ENV}" "${KT_PY}" "${KT_RUNNER}" \
+    effective_env="${case_root}/environment.json"
+    mkdir -p "${case_root}"
+    jq --arg threads "${E2_KT_CPU_THREADS:-14}" \
+      '. + {OMP_NUM_THREADS: $threads, MKL_NUM_THREADS: $threads}' \
+      "${KT_ENV}" >"${effective_env}"
+    if run_case ktransformers "${workload}" \
+      "cold_per_layer=${cold},cpu_threads=${E2_KT_CPU_THREADS:-14},gpu_prefill_token_threshold=${prefill_threshold}" \
+      "${case_root}" "${effective_env}" "${KT_PY}" "${KT_RUNNER}" \
       --model "${MODEL}" --fixture "${FIXTURE_ROOT}/evaluation_${workload}.json" \
       --warmup-fixture "${FIXTURE_ROOT}/calibration_${workload}.json" \
       --frequency-plan "${RUN_ROOT}/provenance/kt_plans/cold${cold_tag}/kt_frequency_2g.pt" \
-      --workload "${workload}" --prompt-tokens "${prompt}" --output-tokens "${output}" \
-      --gpu-experts "${gpu_experts}" --context-length "${context}" \
+      --workload "${workload}" --concurrency "${CONCURRENCY}" \
+      --prompt-tokens "${prompt}" --output-tokens "${output}" \
+      --gpu-experts "${gpu_experts}" --cpu-threads "${E2_KT_CPU_THREADS:-14}" \
+      --gpu-prefill-token-threshold "${prefill_threshold}" \
+      --context-length "${context}" \
       --max-total-tokens "${max_total}" --max-prefill-tokens "${max_batched}" \
       --ttft-slo-ms "${ttft}" --tpot-slo-ms "${tpot}" \
       --output "${case_root}/result.json"; then

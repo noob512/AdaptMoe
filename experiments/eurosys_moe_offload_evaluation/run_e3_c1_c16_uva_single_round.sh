@@ -5,9 +5,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 FORMAL_E3="${SCRIPT_DIR}/run_formal_e3.sh"
 NATIVE_E3="${SCRIPT_DIR}/run_e3_native_copy_vs_uva_phase.sh"
-PLAN_10="${REPO_ROOT}/experiments/qwen_decode_six_mechanism_compare/inputs/cold_decode_plan_2g.json"
-PLAN_38="${REPO_ROOT}/experiments/qwen_decode_six_mechanism_compare/inputs/cold_decode_plan_8g.json"
-PLAN_89="${REPO_ROOT}/experiments/vllm_uvm_e10_multilevel_pressure/inputs/cold89.json"
+PLAN_LOW="${E3_PLAN_LOW:-${REPO_ROOT}/experiments/qwen_decode_six_mechanism_compare/inputs/cold_decode_plan_2g.json}"
+PLAN_MID="${E3_PLAN_MID:-${REPO_ROOT}/experiments/qwen_decode_six_mechanism_compare/inputs/cold_decode_plan_8g.json}"
+PLAN_HIGH="${E3_PLAN_HIGH:-${REPO_ROOT}/experiments/vllm_uvm_e10_multilevel_pressure/inputs/cold89.json}"
+COLD_WIDTH_LOW="${E3_COLD_WIDTH_LOW:-10}"
+COLD_WIDTH_MID="${E3_COLD_WIDTH_MID:-38}"
+COLD_WIDTH_HIGH="${E3_COLD_WIDTH_HIGH:-89}"
 TOP_ROOT="${1:-${SCRIPT_DIR}/artifacts/e3-c1-c16-uva-single-round-$(date -u +%Y%m%dT%H%M%SZ)}"
 RUN_NATIVE_BASELINES="${E3_RUN_NATIVE_BASELINES:-1}"
 RUN_KTRANSFORMERS="${E3_RUN_KTRANSFORMERS:-1}"
@@ -20,7 +23,13 @@ die() { echo "E3 C1/C16 UVA: $*" >&2; exit 1; }
 [[ "${RUN_KTRANSFORMERS}" == 0 || "${RUN_KTRANSFORMERS}" == 1 ]] \
   || die "E3_RUN_KTRANSFORMERS must be 0 or 1"
 [[ ! -e "${TOP_ROOT}" ]] || die "output already exists: ${TOP_ROOT}"
-for path in "${FORMAL_E3}" "${NATIVE_E3}" "${PLAN_10}" "${PLAN_38}" "${PLAN_89}"; do
+for width in "${COLD_WIDTH_LOW}" "${COLD_WIDTH_MID}" "${COLD_WIDTH_HIGH}"; do
+  [[ "${width}" =~ ^[1-9][0-9]*$ ]] || die "invalid cold width: ${width}"
+  (( width <= 128 )) || die "cold width exceeds 128: ${width}"
+done
+(( COLD_WIDTH_LOW < COLD_WIDTH_MID && COLD_WIDTH_MID < COLD_WIDTH_HIGH )) \
+  || die "cold widths must be strictly increasing"
+for path in "${FORMAL_E3}" "${NATIVE_E3}" "${PLAN_LOW}" "${PLAN_MID}" "${PLAN_HIGH}"; do
   [[ -f "${path}" ]] || die "missing file: ${path}"
 done
 mkdir -p "${TOP_ROOT}/ours" "${TOP_ROOT}/provenance"
@@ -67,6 +76,7 @@ run_ours_d() {
     VLLM_CPU_OFFLOAD_UVM_ORIGINAL_VA_PARK_RESUME=1 \
     VLLM_UVM_PROFILE_ALL_EXPERTS_REMOTE=1 \
     VLLM_UVM_PREFILL_GRAPH_CAPTURE_BEFORE_HOT_RESTORE=1 \
+    VLLM_CUDAGRAPH_DISPATCH_AUDIT="${VLLM_CUDAGRAPH_DISPATCH_AUDIT:-1}" \
     VLLM_UVM_ORIGINAL_VA_GRAPH_MIN_FREE_BYTES=201326592 \
     VLLM_UVM_PREFILL_ALLOCATOR_RESERVE_WARMUP_TOKENS="${reserve}" \
     RUN_ROOT="${root}" bash "${FORMAL_E3}"
@@ -92,21 +102,28 @@ run_ours_d() {
 # plus an explicit retained allocator warmup; large shapes cap that eager
 # warmup at the already qualified 20,480-token envelope while the full Graph
 # capture itself owns the complete shape-specific pool.
-run_ours_d short_dialogue 1  "${PLAN_10}" 2264924160 94371840 128   16384 0
-run_ours_d short_dialogue 16 "${PLAN_10}" 2264924160 94371840 2048  16384 0
-run_ours_d ordinary_chat 1   "${PLAN_10}" 2264924160 94371840 512   16384 0
-run_ours_d ordinary_chat 16  "${PLAN_38}" 8606711808 358612992 8192 4096 4096
-run_ours_d medium_context 1  "${PLAN_10}" 2264924160 94371840 2048  16384 0
-run_ours_d medium_context 16 "${PLAN_38}" 8606711808 358612992 20480 4096 4096
-run_ours_d rag_summary 1     "${PLAN_38}" 8606711808 358612992 8192 4096 4096
+selected_low=$((COLD_WIDTH_LOW * 48 * 4718592))
+selected_mid=$((COLD_WIDTH_MID * 48 * 4718592))
+selected_high=$((COLD_WIDTH_HIGH * 48 * 4718592))
+backing_low=$((COLD_WIDTH_LOW * 48 * 196608))
+backing_mid=$((COLD_WIDTH_MID * 48 * 196608))
+backing_high=$((COLD_WIDTH_HIGH * 48 * 196608))
+
+run_ours_d short_dialogue 1  "${PLAN_LOW}" "${selected_low}" "${backing_low}" 128   16384 0
+run_ours_d short_dialogue 16 "${PLAN_LOW}" "${selected_low}" "${backing_low}" 2048  16384 0
+run_ours_d ordinary_chat 1   "${PLAN_LOW}" "${selected_low}" "${backing_low}" 512   16384 0
+run_ours_d ordinary_chat 16  "${PLAN_MID}" "${selected_mid}" "${backing_mid}" 8192 4096 4096
+run_ours_d medium_context 1  "${PLAN_LOW}" "${selected_low}" "${backing_low}" 2048  16384 0
+run_ours_d medium_context 16 "${PLAN_MID}" "${selected_mid}" "${backing_mid}" 20480 4096 4096
+run_ours_d rag_summary 1     "${PLAN_MID}" "${selected_mid}" "${backing_mid}" 8192 4096 4096
 # RAG/C16 retains a 12.21 GiB KV pool and a 131,072-token Prefill Graph
 # workspace. cold63 leaves 14.72 GiB of hot experts, which cannot be restored
 # after capture (only about 10.17 GiB is free). cold89 keeps the request shape
 # unchanged while reducing the hot set to 8.23 GiB and preserving >1 GiB of
 # post-reconcile headroom.
-run_ours_d rag_summary 16    "${PLAN_89}" 20157825024 839909376 20480 4096 4096
-run_ours_d long_generation 1 "${PLAN_10}" 2264924160 94371840 512   16384 0
-run_ours_d long_generation 16 "${PLAN_38}" 8606711808 358612992 8192 4096 4096
+run_ours_d rag_summary 16    "${PLAN_HIGH}" "${selected_high}" "${backing_high}" 20480 4096 4096
+run_ours_d long_generation 1 "${PLAN_LOW}" "${selected_low}" "${backing_low}" 512   16384 0
+run_ours_d long_generation 16 "${PLAN_MID}" "${selected_mid}" "${backing_mid}" 8192 4096 4096
 
 kt_root="${TOP_ROOT}/ktransformers"
 if [[ "${RUN_KTRANSFORMERS}" == 1 ]]; then
@@ -125,7 +142,10 @@ fi
 jq -n --argjson launcher_failed "${failed}" \
   --argjson native_baselines_run "${RUN_NATIVE_BASELINES}" \
   --argjson ktransformers_run "${RUN_KTRANSFORMERS}" \
-  --arg ours_cell_filter "${OURS_CELL_FILTER}" '{
+  --arg ours_cell_filter "${OURS_CELL_FILTER}" \
+  --argjson cold_width_low "${COLD_WIDTH_LOW}" \
+  --argjson cold_width_mid "${COLD_WIDTH_MID}" \
+  --argjson cold_width_high "${COLD_WIDTH_HIGH}" '{
   schema:"eurosys_e3_c1_c16_uva_single_round_v1",
   batches:[1,16],
   workloads:["short_dialogue","ordinary_chat","medium_context","rag_summary","long_generation"],
@@ -136,7 +156,8 @@ jq -n --argjson launcher_failed "${failed}" \
   native_baselines_run:($native_baselines_run == 1),
   ktransformers_run:($ktransformers_run == 1),
   ours_cell_filter:$ours_cell_filter,
-  rag_c16_capacity_tier:"cold89",
+  ours_cold_widths:{low:$cold_width_low,mid:$cold_width_mid,high:$cold_width_high},
+  rag_c16_capacity_tier:("cold" + ($cold_width_high|tostring)),
   skipped_arms_reuse_previous_single_round:true,
   launcher_failed:($launcher_failed == 1)
 }' >"${TOP_ROOT}/configuration.json"

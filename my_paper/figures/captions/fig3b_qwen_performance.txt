@@ -1,0 +1,1 @@
+Performance comparison of six execution configurations on Qwen3-30B-A3B FP8 at batch sizes 1 and 16. AdaptMoE combines phase-specific CUDA Graphs with GPU-local/copy prefill and remote decode. Rows report steady decode throughput, TTFT, end-to-end latency, and TPOT. Values are single-run observations; no repeat-based error bars are shown.

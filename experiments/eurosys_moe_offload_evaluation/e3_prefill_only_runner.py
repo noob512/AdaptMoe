@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Run one Qwen E3 Prefill-only batch directly through the in-process engine.
+"""Run Qwen E3 Prefill-only batches directly through the in-process engine.
 
-The whole batch is admitted before the only EngineCore step.  ``max_tokens=1``
+Each whole batch is admitted before one timed EngineCore step.  ``max_tokens=1``
 means that step performs Prompt Prefill plus first-token sampling and finishes
-the requests; no Decode step, HTTP server, or client is involved.
+the requests; no Decode step, HTTP server, or client is involved.  Optional
+conditioning and measurement repeats use complete real requests and an
+untimed empty cleanup step between batches.
 """
 
 from __future__ import annotations
@@ -65,6 +67,12 @@ ARMS = {
         "phase_mode": "off",
         "prefill_topology": None,
     },
+    "native_graph_copy_on_forward": {
+        "custom": False,
+        "graph_prefill": True,
+        "phase_mode": "off",
+        "prefill_topology": None,
+    },
 }
 
 
@@ -96,6 +104,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--expected-parameter-count", required=True, type=int)
     parser.add_argument("--expected-full-parameter-bytes", required=True, type=int)
     parser.add_argument("--expected-selected-bytes", required=True, type=int)
+    parser.add_argument("--expected-native-parameter-count", default=0, type=int)
+    parser.add_argument("--expected-native-parameter-bytes", default=0, type=int)
+    parser.add_argument("--conditioning-repeats", default=0, type=int)
+    parser.add_argument("--measurement-repeats", default=1, type=int)
     parser.add_argument("--seed", default=0, type=int)
     return parser.parse_args()
 
@@ -119,15 +131,17 @@ def main() -> int:
             "Prefill exceeds max-num-batched-tokens")
     require(args.max_model_len >= args.prompt_tokens + 1,
             "max-model-len cannot hold Prefill plus sampled token")
+    require(args.conditioning_repeats >= 0, "conditioning repeats must be nonnegative")
+    require(args.measurement_repeats > 0, "measurement repeats must be positive")
 
     exact_names = [
         line.strip()
         for line in args.exact_names.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    require(len(exact_names) == args.expected_parameter_count,
-            "exact-name count differs")
     if contract["custom"]:
+        require(len(exact_names) == args.expected_parameter_count,
+                "exact-name count differs")
         require(args.expert_plan is not None and args.expert_plan.is_file(),
                 "custom arm requires an expert plan")
         require(os.environ.get("VLLM_CPU_OFFLOAD_GRAPH_STATIC_ALIAS") == "1",
@@ -285,18 +299,6 @@ def main() -> int:
             seed=args.seed,
             ignore_eos=True,
         )
-        prompts = [
-            TokensPrompt(prompt_token_ids=list(item["prompt_token_ids"]))
-            for item in selected
-        ]
-        llm._validate_and_add_requests(
-            prompts=prompts,
-            params=sampling,
-            use_tqdm=False,
-            lora_request=None,
-            priority=None,
-        )
-
         core_client = llm.llm_engine.engine_core
         core = getattr(core_client, "engine_core", None)
         require(core is not None, "in-process EngineCore is unavailable")
@@ -312,34 +314,131 @@ def main() -> int:
         scheduler.schedule = traced_schedule
         graph_before = tracker.snapshot()
         counter_before_request = dataclasses.asdict(compilation_counter.clone())
-        torch.cuda.synchronize()
-        started = time.perf_counter()
-        outputs = llm.llm_engine.step()
-        torch.cuda.synchronize()
-        prefill_ms = (time.perf_counter() - started) * 1000.0
+        roles = ["conditioning"] * args.conditioning_repeats + [
+            "measurement"
+        ] * args.measurement_repeats
+        role_indices = {"conditioning": 0, "measurement": 0}
+        cycles: list[dict[str, Any]] = []
+        for cycle_index, role in enumerate(roles):
+            prompts = [
+                TokensPrompt(prompt_token_ids=list(item["prompt_token_ids"]))
+                for item in selected
+            ]
+            llm._validate_and_add_requests(
+                prompts=prompts,
+                params=sampling,
+                use_tqdm=False,
+                lora_request=None,
+                priority=None,
+            )
+
+            schedule_count_before = len(schedules)
+            cycle_graph_before = tracker.snapshot()
+            torch.cuda.synchronize()
+            profile_role = os.environ.get(
+                "E3_NSYS_PREFILL_CAPTURE_ROLE", "measurement"
+            )
+            profile_role_index = int(os.environ.get(
+                "E3_NSYS_PREFILL_CAPTURE_ROLE_INDEX", "0"
+            ))
+            profile_cycle = (
+                os.environ.get("E3_NSYS_PREFILL_CAPTURE", "0") == "1"
+                and role == profile_role
+                and role_indices[role] == profile_role_index
+            )
+            if profile_cycle:
+                status = int(torch.cuda.cudart().cudaProfilerStart())
+                require(status == 0, f"cudaProfilerStart failed: {status}")
+                torch.cuda.nvtx.range_push(
+                    f"e3_prefill_step:{args.arm}:{role}:{role_indices[role]}"
+                )
+            try:
+                started = time.perf_counter()
+                outputs = llm.llm_engine.step()
+                torch.cuda.synchronize()
+            finally:
+                if profile_cycle:
+                    torch.cuda.nvtx.range_pop()
+                    status = int(torch.cuda.cudart().cudaProfilerStop())
+                    require(status == 0, f"cudaProfilerStop failed: {status}")
+            prefill_ms = (time.perf_counter() - started) * 1000.0
+            cycle_graph_delta = tracker.delta(
+                cycle_graph_before, tracker.snapshot()
+            )
+
+            require(len(schedules) == schedule_count_before + 1,
+                    "Prefill invoked scheduler more than once")
+            schedule = schedules[-1]
+            phase.validate_prefill(schedule, args.batch_size)
+            require(schedule["total_num_scheduled_tokens"] == expected_prefill_tokens,
+                    "scheduled Prefill token count differs")
+            require(len(outputs) == args.batch_size, "Prefill output batch differs")
+            records = phase.output_records(outputs)
+            require(len(records) == args.batch_size, "output record count differs")
+            require(all(record["finished"] for record in records),
+                    "max_tokens=1 did not finish every request")
+            require(all(len(record["output_token_ids"]) == 1 for record in records),
+                    "a request did not produce exactly one sampled token")
+            require(not llm.llm_engine.has_unfinished_requests(),
+                    "requests remain after the Prefill step")
+            expected_replays = 1 if graph_prefill else 0
+            require(cycle_graph_delta.get("full_replay", 0) == expected_replays,
+                    "Prefill Graph replay count differs")
+            ttft_values = [
+                float(record["ttft_ms"])
+                for record in records
+                if record.get("ttft_ms") is not None
+            ]
+            cycles.append(
+                {
+                    "cycle_index": cycle_index,
+                    "role": role,
+                    "role_index": role_indices[role],
+                    "prefill_step_ms": prefill_ms,
+                    "prompt_tokens_per_second": (
+                        expected_prefill_tokens * 1000.0 / prefill_ms
+                    ),
+                    "request_ttft_ms_median": (
+                        statistics.median(ttft_values) if ttft_values else None
+                    ),
+                    "graph_wrapper_delta_prefill": cycle_graph_delta,
+                    "schedule": schedule,
+                    "output_token_ids_sha256": output_hash(records),
+                    "outputs": records,
+                }
+            )
+            role_indices[role] += 1
+
+            # V1 releases per-request scheduler state on the next step.  Keep
+            # this empty cleanup outside the Prefill timing boundary so every
+            # repeated batch starts from the same scheduler state.
+            cleanup_outputs = llm.llm_engine.step()
+            require(not cleanup_outputs,
+                    "finished-request cleanup unexpectedly returned outputs")
+
         graph_delta = tracker.delta(graph_before, tracker.snapshot())
         counter_after_request = dataclasses.asdict(compilation_counter.clone())
-
-        require(len(schedules) == 1, "Prefill invoked scheduler more than once")
-        schedule = schedules[0]
-        phase.validate_prefill(schedule, args.batch_size)
-        require(schedule["total_num_scheduled_tokens"] == expected_prefill_tokens,
-                "scheduled Prefill token count differs")
-        require(len(outputs) == args.batch_size, "Prefill output batch differs")
-        records = phase.output_records(outputs)
-        require(len(records) == args.batch_size, "output record count differs")
-        require(all(record["finished"] for record in records),
-                "max_tokens=1 did not finish every request")
-        require(all(len(record["output_token_ids"]) == 1 for record in records),
-                "a request did not produce exactly one sampled token")
-        require(not llm.llm_engine.has_unfinished_requests(),
-                "requests remain after the only Prefill step")
-        expected_replays = 1 if graph_prefill else 0
-        require(graph_delta.get("full_replay", 0) == expected_replays,
-                "Prefill Graph replay count differs")
         require(counter_after_request["num_cudagraph_captured"]
                 == counter_before_request["num_cudagraph_captured"],
                 "measurement caused an unexpected Graph recapture")
+
+        measurement_cycles = [
+            item for item in cycles if item["role"] == "measurement"
+        ]
+        conditioning_cycles = [
+            item for item in cycles if item["role"] == "conditioning"
+        ]
+        measurement_samples = [
+            float(item["prefill_step_ms"]) for item in measurement_cycles
+        ]
+        conditioning_samples = [
+            float(item["prefill_step_ms"]) for item in conditioning_cycles
+        ]
+        require(len({item["output_token_ids_sha256"] for item in cycles}) == 1,
+                "repeated batches produced different token hashes")
+        final_cycle = cycles[-1]
+        records = final_cycle["outputs"]
+        schedule = final_cycle["schedule"]
 
         manifest_after = read_manifest(args.offload_manifest)
         serving_records = manifest_after[len(manifest_before):]
@@ -351,9 +450,18 @@ def main() -> int:
             item for item in manifest_after
             if item.get("event") == "cpu_offload_parameter"
         ]
-        if args.arm == "native_copy_on_forward":
-            require(len(parameter_records) == args.expected_parameter_count,
-                    "native copied Parameter count differs")
+        if not contract["custom"]:
+            if args.expected_native_parameter_count > 0:
+                require(
+                    len(parameter_records) == args.expected_native_parameter_count,
+                    "native copied Parameter count differs",
+                )
+            if args.expected_native_parameter_bytes > 0:
+                require(
+                    sum(int(item.get("bytes", 0)) for item in parameter_records)
+                    == args.expected_native_parameter_bytes,
+                    "native copied Parameter bytes differ",
+                )
             require(all(item.get("copy_on_forward") is True
                         for item in parameter_records),
                     "native manifest does not prove copy-on-forward")
@@ -361,11 +469,6 @@ def main() -> int:
         diagnostics_after_prefill = diagnostics_snapshot(
             utils, get_static_alias_diagnostics
         )
-        ttft_values = [
-            float(record["ttft_ms"])
-            for record in records
-            if record.get("ttft_ms") is not None
-        ]
         result.update(
             {
                 "status": "ok",
@@ -384,12 +487,24 @@ def main() -> int:
                 "graph_wrapper_delta_prefill": graph_delta,
                 "schedule": schedule,
                 "timing": {
-                    "prefill_step_ms": prefill_ms,
-                    "prompt_tokens_per_second": expected_prefill_tokens * 1000.0 / prefill_ms,
-                    "request_ttft_ms_median": (
-                        statistics.median(ttft_values) if ttft_values else None
+                    "prefill_step_ms": statistics.median(measurement_samples),
+                    "first_request_prefill_step_ms": cycles[0]["prefill_step_ms"],
+                    "conditioning_prefill_step_ms": (
+                        phase.summarize(conditioning_samples)
+                        if conditioning_samples else None
                     ),
+                    "measurement_prefill_step_ms": phase.summarize(
+                        measurement_samples
+                    ),
+                    "prompt_tokens_per_second": (
+                        expected_prefill_tokens * 1000.0
+                        / statistics.median(measurement_samples)
+                    ),
+                    "request_ttft_ms_median": final_cycle[
+                        "request_ttft_ms_median"
+                    ],
                 },
+                "cycles": cycles,
                 "diagnostics": {
                     "after_load": diagnostics_after_load,
                     "after_prefill": diagnostics_after_prefill,
@@ -407,7 +522,9 @@ def main() -> int:
                         int(item.get("bytes", 0)) for item in parameter_records
                     ),
                 },
-                "output_token_ids_sha256": output_hash(records),
+                "output_token_ids_sha256": final_cycle[
+                    "output_token_ids_sha256"
+                ],
                 "outputs": records,
             }
         )

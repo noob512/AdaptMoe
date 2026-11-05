@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one E2 C16 workload through the SGLang Engine API.
+"""Run one E2 C1/C16 workload through the SGLang Engine API.
 
 Passing one ``list[list[int]]`` to ``Engine.generate`` makes the tokenizer
 manager send one ``BatchTokenizedGenerateReqInput``.  This bypasses HTTP and
@@ -44,8 +44,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--frequency-plan", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--workload", required=True)
+    parser.add_argument("--concurrency", choices=(1, 16), default=16, type=int)
     parser.add_argument("--prompt-tokens", required=True, type=int)
     parser.add_argument("--gpu-experts", type=int, default=63)
+    parser.add_argument("--cpu-threads", type=int, default=14)
+    parser.add_argument("--gpu-prefill-token-threshold", type=int, default=0)
     parser.add_argument("--output-tokens", type=int, default=32)
     parser.add_argument("--warmup-requests", type=int, default=3)
     parser.add_argument("--warmup-output-tokens", type=int, default=8)
@@ -60,6 +63,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.gpu_prefill_token_threshold < 0:
+        raise SystemExit("--gpu-prefill-token-threshold must be non-negative")
     if args.output.exists():
         raise SystemExit(f"output already exists: {args.output}")
     for path in (args.model / "config.json", args.fixture, args.warmup_fixture,
@@ -71,13 +76,15 @@ def main() -> int:
     if eval_metadata.get("workload") != args.workload or \
             warm_metadata.get("workload") != args.workload:
         raise SystemExit("fixture workload differs from --workload")
-    if len(evaluation) < 16 or len(warmups) < args.warmup_requests:
+    if len(evaluation) < args.concurrency or len(warmups) < args.warmup_requests:
         raise SystemExit("fixture does not contain the required requests")
     if any(
         len(request.prompt_token_ids) != args.prompt_tokens
-        for request in evaluation[:16]
+        for request in evaluation[:args.concurrency]
     ):
-        raise SystemExit("the first 16 evaluation prompts have unexpected lengths")
+        raise SystemExit(
+            "the selected evaluation prompts have unexpected lengths"
+        )
 
     import sglang as sgl
 
@@ -92,7 +99,7 @@ def main() -> int:
             "fixture": str(args.fixture.resolve()),
             "warmup_fixture": str(args.warmup_fixture.resolve()),
             "frequency_plan": str(args.frequency_plan.resolve()),
-            "concurrency": 16,
+            "concurrency": args.concurrency,
             "prompt_tokens": args.prompt_tokens,
             "output_tokens": args.output_tokens,
             "warmup_requests": args.warmup_requests,
@@ -100,16 +107,32 @@ def main() -> int:
             "context_length": args.context_length,
             "max_total_tokens": args.max_total_tokens,
             "max_prefill_tokens": args.max_prefill_tokens,
-            "max_running_requests": 16,
+            "max_running_requests": args.concurrency,
             "gpu_experts_per_layer": args.gpu_experts,
-            "cuda_graph_batch_sizes": [1, 4, 8, 16],
+            "cpu_threads": args.cpu_threads,
+            "gpu_prefill_token_threshold": args.gpu_prefill_token_threshold,
+            "cuda_graph_batch_sizes": (
+                [1] if args.concurrency == 1 else [1, 4, 8, 16]
+            ),
             "transport": "none",
             "http_server_started": False,
             "client_used": False,
-            "measurement_admission": "one list[list[int]] Engine.generate call",
-            "scheduler_message": "BatchTokenizedGenerateReqInput(batch=16)",
-            "measurement_request_batch_size": 16,
-            "prefill_decode_policy": "prefill-priority; mixed chunk disabled",
+            "measurement_admission": (
+                "one token list Engine.generate call"
+                if args.concurrency == 1
+                else "one list[list[int]] Engine.generate call"
+            ),
+            "scheduler_message": (
+                "TokenizedGenerateReqInput(batch=1)"
+                if args.concurrency == 1
+                else "BatchTokenizedGenerateReqInput(batch=16)"
+            ),
+            "measurement_request_batch_size": args.concurrency,
+            "prefill_decode_policy": (
+                "prefill-priority; mixed chunk enabled"
+                if args.concurrency == 1
+                else "prefill-priority; mixed chunk disabled"
+            ),
             "ttft_slo_ms": args.ttft_slo_ms,
             "tpot_slo_ms": args.tpot_slo_ms,
         },
@@ -123,7 +146,7 @@ def main() -> int:
             model_path=str(args.model),
             tp_size=1,
             context_length=args.context_length,
-            max_running_requests=16,
+            max_running_requests=args.concurrency,
             mem_fraction_static=0.97,
             max_total_tokens=args.max_total_tokens,
             chunked_prefill_size=args.max_prefill_tokens,
@@ -134,7 +157,7 @@ def main() -> int:
             trust_remote_code=True,
             kt_weight_path=str(args.model),
             kt_method="BF16",
-            kt_cpuinfer=14,
+            kt_cpuinfer=args.cpu_threads,
             kt_threadpool_count=1,
             # The CLI normalizes ``--kt-numa-nodes 0`` to a list.  This runner
             # constructs ServerArgs directly, so preserve that normalized
@@ -145,11 +168,13 @@ def main() -> int:
             kt_expert_placement_strategy="frequency",
             init_expert_location=str(args.frequency_plan),
             kt_max_deferred_experts_per_token=0,
-            kt_gpu_prefill_token_threshold=0,
+            kt_gpu_prefill_token_threshold=args.gpu_prefill_token_threshold,
             attention_backend="flashinfer",
-            cuda_graph_max_bs=16,
-            cuda_graph_bs=[1, 4, 8, 16],
-            enable_mixed_chunk=False,
+            cuda_graph_max_bs=args.concurrency,
+            cuda_graph_bs=(
+                [1] if args.concurrency == 1 else [1, 4, 8, 16]
+            ),
+            enable_mixed_chunk=args.concurrency == 1,
             disable_shared_experts_fusion=True,
             disable_radix_cache=True,
             enable_metrics=True,
@@ -178,28 +203,59 @@ def main() -> int:
             if warm["successful_requests"] != 1:
                 raise RuntimeError(f"warmup {index} generated {len(output_ids)} tokens")
 
-        request_ids = [f"c16-measurement-{index:02d}" for index in range(16)]
-        prompts = [request.prompt_token_ids for request in evaluation[:16]]
+        request_ids = [
+            f"c{args.concurrency}-measurement-{index:02d}"
+            for index in range(args.concurrency)
+        ]
+        prompts = [
+            request.prompt_token_ids
+            for request in evaluation[:args.concurrency]
+        ]
         print(
             "DIRECT_C16_MEASUREMENT_DISPATCH "
-            "api_batch_size=16 scheduler_message=BatchTokenizedGenerateReqInput",
+            f"api_batch_size={args.concurrency} scheduler_message="
+            + (
+                "TokenizedGenerateReqInput"
+                if args.concurrency == 1
+                else "BatchTokenizedGenerateReqInput"
+            ),
             flush=True,
         )
         started = time.perf_counter()
-        stream = engine.generate(
-            input_ids=prompts,
-            sampling_params=[sampling_params(args.output_tokens) for _ in range(16)],
-            stream=True,
-            rid=request_ids,
+        input_ids: list[int] | list[list[int]] = (
+            prompts[0] if args.concurrency == 1 else prompts
         )
-        token_times: list[list[float]] = [[] for _ in range(16)]
-        output_ids_by_request: list[list[int]] = [[] for _ in range(16)]
-        completion_counts = [0] * 16
+        request_rids: str | list[str] = (
+            request_ids[0] if args.concurrency == 1 else request_ids
+        )
+        request_sampling: dict[str, Any] | list[dict[str, Any]] = (
+            sampling_params(args.output_tokens)
+            if args.concurrency == 1
+            else [
+                sampling_params(args.output_tokens)
+                for _ in range(args.concurrency)
+            ]
+        )
+        stream = engine.generate(
+            input_ids=input_ids,
+            sampling_params=request_sampling,
+            stream=True,
+            rid=request_rids,
+        )
+        token_times: list[list[float]] = [
+            [] for _ in range(args.concurrency)
+        ]
+        output_ids_by_request: list[list[int]] = [
+            [] for _ in range(args.concurrency)
+        ]
+        completion_counts = [0] * args.concurrency
         grouped_events = 0
-        final_meta: list[dict[str, Any]] = [{} for _ in range(16)]
+        final_meta: list[dict[str, Any]] = [
+            {} for _ in range(args.concurrency)
+        ]
         for chunk in stream:
             observed = time.perf_counter()
-            index = int(chunk["index"])
+            index = int(chunk.get("index", 0))
             meta = chunk.get("meta_info") or {}
             completion = int(meta.get("completion_tokens", completion_counts[index]))
             new_tokens = max(0, completion - completion_counts[index])
@@ -216,7 +272,9 @@ def main() -> int:
 
         finished = time.perf_counter()
         records: list[dict[str, Any]] = []
-        for index, fixture_request in enumerate(evaluation[:16]):
+        for index, fixture_request in enumerate(
+            evaluation[:args.concurrency]
+        ):
             times = token_times[index]
             ids = output_ids_by_request[index]
             itl = [(right - left) * 1000.0 for left, right in zip(times, times[1:])]
@@ -237,11 +295,11 @@ def main() -> int:
             })
         successful = [record for record in records if record["success"]]
         measurement = {
-            "request_count": 16,
+            "request_count": args.concurrency,
             "successful_requests": len(successful),
-            "failed_requests": 16 - len(successful),
-            "api_batch_size": 16,
-            "admitted_request_count": 16,
+            "failed_requests": args.concurrency - len(successful),
+            "api_batch_size": args.concurrency,
+            "admitted_request_count": args.concurrency,
             "single_admission_batch": True,
             "all_requests_in_one_generate_call": True,
             "scheduler_batch_proof_source": "run.log Prefill batch #new-seq",
@@ -260,9 +318,20 @@ def main() -> int:
                 "tpot_ms": args.tpot_slo_ms,
             },
             "requests": records,
+            "phase_metrics": {
+                "definition": (
+                    "Prefill E2E is dispatch start through the first token "
+                    "from every admitted request"
+                ),
+                "prefill_e2e_ms": max(
+                    float(record["ttft_ms"]) for record in successful
+                ) if successful else None,
+            },
         }
         result["measurement"] = measurement
-        result["status"] = "ok" if len(successful) == 16 else "error"
+        result["status"] = (
+            "ok" if len(successful) == args.concurrency else "error"
+        )
     except BaseException as exc:
         result["status"] = "error"
         result["error"] = f"{type(exc).__name__}: {exc}"

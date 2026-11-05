@@ -390,12 +390,18 @@ def run_batch(
     finished: set[str] = set()
     first_step_ids: list[str] = []
     step_count = 0
+    step_records: list[dict[str, Any]] = []
+    all_prefills_complete_step_index: int | None = None
+    requests_with_first_token: set[str] = set()
 
     while llm.llm_engine.has_unfinished_requests():
+        step_started = time.perf_counter()
         step_outputs = llm.llm_engine.step()
         observed_at = time.perf_counter()
         step_count += 1
         step_ids: list[str] = []
+        step_output_tokens = 0
+        step_finished_requests = 0
         for output in step_outputs:
             request_id = str(output.request_id)
             if request_id not in expected_ids:
@@ -404,12 +410,33 @@ def run_batch(
             if len(output.outputs) != 1:
                 raise RuntimeError(f"request {request_id} returned multiple choices")
             delta_ids = list(output.outputs[0].token_ids)
+            step_output_tokens += len(delta_ids)
+            if delta_ids and not output_ids[request_id]:
+                requests_with_first_token.add(request_id)
             output_ids[request_id].extend(delta_ids)
             token_times[request_id].extend([observed_at] * len(delta_ids))
             if output.finished:
                 finished.add(request_id)
+                step_finished_requests += 1
         if step_count == 1:
             first_step_ids = step_ids
+        if (
+            requests_with_first_token == expected_ids
+            and all_prefills_complete_step_index is None
+        ):
+            all_prefills_complete_step_index = step_count
+        step_records.append(
+            {
+                "index": step_count,
+                "elapsed_ms": (observed_at - step_started) * 1000.0,
+                "output_request_count": len(step_ids),
+                "output_token_count": step_output_tokens,
+                "finished_request_count": step_finished_requests,
+                "is_prefill_boundary": (
+                    all_prefills_complete_step_index == step_count
+                ),
+            }
+        )
 
     if finished != expected_ids:
         raise RuntimeError(
@@ -417,6 +444,20 @@ def run_batch(
             f"actual={sorted(finished)}"
         )
     finished_at = time.perf_counter()
+
+    # V1 keeps IDs completed by the last token step until the following
+    # scheduler step, where the worker releases its per-request cached state.
+    # The direct harness used to add the next batch immediately, so that
+    # cleanup and a new pure-Prefill Graph replay shared one step.  DeepSeek
+    # Triton MLA can then replay the graph with stale request metadata.  Drive
+    # the required empty cleanup step explicitly between independent batches;
+    # keep it outside the request timing boundary.
+    cleanup_outputs = llm.llm_engine.step()
+    if cleanup_outputs:
+        raise RuntimeError(
+            "finished-request cleanup unexpectedly produced request outputs"
+        )
+
     records: list[dict[str, Any]] = []
     for request_id, fixture_request in zip(request_ids, fixture_requests):
         times = token_times[request_id]
@@ -451,12 +492,30 @@ def run_batch(
 
     successful = [record for record in records if record["success"]]
     ttft_values = [float(record["ttft_ms"]) for record in successful]
-    tpot_values = [float(record["tpot_ms"]) for record in successful]
+    tpot_values = [
+        float(record["tpot_ms"])
+        for record in successful
+        if record["tpot_ms"] is not None
+    ]
     e2e_values = [float(record["e2e_ms"]) for record in successful]
     slo_satisfied = sum(
         record["ttft_ms"] <= ttft_slo_ms
-        and record["tpot_ms"] <= tpot_slo_ms
+        and (
+            record["tpot_ms"] is None
+            or record["tpot_ms"] <= tpot_slo_ms
+        )
         for record in successful
+    )
+    if all_prefills_complete_step_index is None:
+        raise RuntimeError("not every request emitted a first token")
+    prefill_records = step_records[:all_prefills_complete_step_index]
+    steady_decode_records = step_records[all_prefills_complete_step_index:]
+    prefill_engine_ms = sum(float(item["elapsed_ms"]) for item in prefill_records)
+    steady_decode_ms = sum(
+        float(item["elapsed_ms"]) for item in steady_decode_records
+    )
+    steady_decode_tokens = sum(
+        int(item["output_token_count"]) for item in steady_decode_records
     )
     return {
         "concurrency": len(fixture_requests),
@@ -479,6 +538,27 @@ def run_batch(
         "first_step_request_count": len(first_step_ids),
         "single_first_step_batch": set(first_step_ids) == expected_ids,
         "engine_steps": step_count,
+        "engine_step_records": step_records,
+        "phase_metrics": {
+            "definition": (
+                "Prefill includes EngineCore steps through the first token from "
+                "every admitted request; steady Decode includes only later steps"
+            ),
+            "prefill_step_count": len(prefill_records),
+            "prefill_engine_ms": prefill_engine_ms,
+            "prefill_e2e_ms": max(
+                (times[0] - started_at) * 1000.0
+                for times in token_times.values()
+            ),
+            "steady_decode_step_count": len(steady_decode_records),
+            "steady_decode_elapsed_ms": steady_decode_ms,
+            "steady_decode_output_tokens": steady_decode_tokens,
+            "steady_decode_tokens_per_second": (
+                steady_decode_tokens * 1000.0 / steady_decode_ms
+                if steady_decode_ms > 0.0
+                else None
+            ),
+        },
         "elapsed_seconds": finished_at - started_at,
         "ttft_ms": distribution(ttft_values),
         "tpot_ms": distribution(tpot_values),

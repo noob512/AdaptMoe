@@ -131,16 +131,43 @@ prepare_plans() {
 run_native_arm() {
   local arm="$1" workload="$2" port cpu_gb backend case_root
   local max_len kv_bytes max_batched max_num_seqs attempt_tag
+  local graph_mode compilation exact_names_file exact_name_count
+  local -a graph_args
   max_len="$(profile_value "${workload}" max_model_len)"
   kv_bytes="$(profile_value "${workload}" kv_cache_bytes)"
   max_batched="$(profile_value "${workload}" max_batched_tokens)"
   max_num_seqs="$(profile_value_default "${workload}" concurrency 1)"
   case "${arm}" in
     native_all_gpu) port=30401; cpu_gb=0; backend="" ;;
-    native_pinned_uva) port=30402; cpu_gb=0.01; backend=uva ;;
-    native_copy_on_forward) port=30403; cpu_gb=0.01; backend=copy ;;
+    native_pinned_uva)
+      port=30402
+      cpu_gb="$(profile_value_default "${workload}" native_offload_gb 0.01)"
+      backend=uva
+      ;;
+    native_copy_on_forward)
+      port=30403
+      cpu_gb="$(profile_value_default "${workload}" native_offload_gb 0.01)"
+      backend=copy
+      ;;
     *) die "unknown native arm ${arm}" ;;
   esac
+  graph_mode="NONE"
+  if [[ "${arm}" == native_pinned_uva \
+        || "${arm}" == native_copy_on_forward ]]; then
+    graph_mode="${MATRIX_NATIVE_CUDAGRAPH_MODE:-${MATRIX_NATIVE_UVA_CUDAGRAPH_MODE:-NONE}}"
+  fi
+  case "${graph_mode}" in
+    NONE|FULL_DECODE_ONLY|FULL_SEPARATE) ;;
+    *) die "unsupported native CUDA Graph mode: ${graph_mode}" ;;
+  esac
+
+  exact_names_file=""
+  exact_name_count="$(profile_value_default "${workload}" native_copy_exact_parameter_names '[]' | jq 'length')"
+  if [[ "${arm}" == native_copy_on_forward && "${exact_name_count}" -gt 0 ]]; then
+    cpu_gb="$(profile_value "${workload}" native_copy_exact_offload_gb)"
+    exact_names_file="${RUN_ROOT}/provenance/native_copy_exact_${workload}.json"
+    profile_value "${workload}" native_copy_exact_parameter_names >"${exact_names_file}"
+  fi
 
   # Preserve a previously successful cell when resuming an interrupted matrix.
   if find "${RUN_ROOT}/cases/${arm}/${workload}" -mindepth 2 -maxdepth 2 \
@@ -154,7 +181,15 @@ run_native_arm() {
   # if that still fails, keep the request unchanged and reduce the Prefill
   # chunk size to 4096 and then 2048 tokens.
   local -a candidate_tags candidate_chunks
-  if [[ "${workload}" == rag_summary && "${SINGLE_ATTEMPT}" == 1 ]]; then
+  if [[ "${workload}" == rag_summary && "${SINGLE_ATTEMPT}" == 1 \
+        && "${max_batched}" -lt 2048 ]]; then
+    # The DeepSeek Triton MLA Native-UVA path is only qualified for
+    # 128-token pure-Prefill Graphs.  Respect an explicitly smaller frozen
+    # profile instead of silently widening it back to the historical 2K
+    # eager/Decode-Graph fallback.
+    candidate_tags=("attempt_01_frozen_${max_batched}")
+    candidate_chunks=("${max_batched}")
+  elif [[ "${workload}" == rag_summary && "${SINGLE_ATTEMPT}" == 1 ]]; then
     candidate_tags=(attempt_01_frozen_2048)
     candidate_chunks=(2048)
   elif [[ "${workload}" == rag_summary ]]; then
@@ -177,6 +212,28 @@ run_native_arm() {
     [[ ! -e "${case_root}" && ! -e "${case_root}.runner.log" ]] || continue
     mkdir -p "$(dirname "${case_root}")"
     local -a overrides=("PYTORCH_ALLOC_CONF=expandable_segments:True")
+    graph_args=(--enforce-eager)
+    compilation='{"mode":"NONE","cudagraph_mode":"NONE"}'
+    if [[ "${graph_mode}" == FULL_DECODE_ONLY ]]; then
+      compilation='{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1],"max_cudagraph_capture_size":1}'
+      graph_args=(--compilation-config "${compilation}")
+      overrides+=(
+        "VLLM_TRITON_MLA_EXPERIMENTAL_FULL_CUDAGRAPH=1"
+        "VLLM_CUDAGRAPH_DISPATCH_AUDIT=1"
+      )
+    elif [[ "${graph_mode}" == FULL_SEPARATE ]]; then
+      compilation="$(jq -cn --argjson prefill "${chunk}" --argjson decode 1 \
+        --argjson copy_inputs "${MATRIX_NATIVE_CUDAGRAPH_COPY_INPUTS:-false}" \
+        '{mode:"NONE",cudagraph_mode:"FULL_SEPARATE",
+          cudagraph_capture_sizes:([$decode,$prefill]|unique|sort),
+          max_cudagraph_capture_size:([$decode,$prefill]|max),
+          cudagraph_copy_inputs:$copy_inputs}')"
+      graph_args=(--compilation-config "${compilation}")
+      overrides+=(
+        "VLLM_TRITON_MLA_EXPERIMENTAL_FULL_CUDAGRAPH=1"
+        "VLLM_CUDAGRAPH_DISPATCH_AUDIT=1"
+      )
+    fi
     if [[ -n "${backend}" ]]; then
       overrides+=("VLLM_CPU_OFFLOAD_BACKEND=${backend}")
       overrides+=("VLLM_CPU_OFFLOAD_MANIFEST_FILE=${case_root}/offload_manifest.jsonl")
@@ -184,18 +241,28 @@ run_native_arm() {
     fi
     if [[ "${backend}" == copy ]]; then
       overrides+=("VLLM_CPU_OFFLOAD_COPY_SYNC=0" "VLLM_CPU_OFFLOAD_COPY_TRACE=0")
+      if [[ -n "${exact_names_file}" ]]; then
+        overrides+=("VLLM_CPU_OFFLOAD_EXACT_NAMES_FILE=${exact_names_file}")
+      fi
+      if [[ "${MATRIX_NATIVE_COPY_STATIC_BANK:-0}" == 1 ]]; then
+        overrides+=(
+          "VLLM_CPU_OFFLOAD_STATIC_BANK=1"
+          "VLLM_DISABLE_SHARED_EXPERTS_STREAM=1"
+        )
+      fi
     fi
     if run_block "${arm}" "${workload}" \
-      "cpu_offload_gb=${cpu_gb},max_batched_tokens=${chunk},expandable_segments=true" \
+      "cpu_offload_gb=${cpu_gb},max_batched_tokens=${chunk},expandable_segments=true,cudagraph_mode=${graph_mode}" \
       "${case_root}" ours "${VLLM_PY}" "${NATIVE_ENV}" "${port}" \
       "${overrides[@]}" -- \
       taskset -c 0-13 "${VLLM_PY}" -m vllm.entrypoints.openai.api_server \
       --host 127.0.0.1 --port "${port}" --disable-frontend-multiprocessing \
-      --model "${MODEL}" --trust-remote-code --dtype bfloat16 --enforce-eager \
+      --model "${MODEL}" --trust-remote-code --dtype bfloat16 \
       --max-model-len "${max_len}" --gpu-memory-utilization 0.97 \
       --kv-cache-memory-bytes "${kv_bytes}" --cpu-offload-gb "${cpu_gb}" \
       --max-num-batched-tokens "${chunk}" --max-num-seqs "${max_num_seqs}" \
-      --no-enable-prefix-caching --generation-config vllm; then
+      --no-enable-prefix-caching --generation-config vllm \
+      "${graph_args[@]}"; then
       return 0
     fi
   done
@@ -223,6 +290,7 @@ run_ours_workload() {
   case_suffix=""
   case "${execution_mode}" in
     FULL_SEPARATE)
+      execution_overrides+=("VLLM_CUDAGRAPH_DISPATCH_AUDIT=1")
       compilation="$(jq -cn --argjson prefill "${prefill}" \
         --argjson decode "${decode_graph_sizes}" \
         '($decode + [$prefill] | unique | sort) as $sizes |
@@ -263,7 +331,7 @@ run_ours_workload() {
   esac
   local -a cold_candidates
   if [[ "${SINGLE_ATTEMPT}" == 1 ]]; then
-    cold_candidates=(1)
+    cold_candidates=("$(profile_value_default "${workload}" ours_cold_per_layer 1)")
   else
     mapfile -t cold_candidates < <(seq 1 16)
   fi
@@ -354,8 +422,10 @@ run_kt_workload() {
     [[ ! -e "${case_root}" && ! -e "${case_root}.runner.log" ]] || continue
     mkdir -p "$(dirname "${case_root}")"
     if run_block ktransformers "${workload}" \
-      "cold_per_layer=${cold},max_total_tokens=${kv_tokens}" \
-      "${case_root}" ktransformers "${KT_PY}" "${KT_ENV}" 30405 -- \
+      "cold_per_layer=${cold},max_total_tokens=${kv_tokens},cpu_threads=${MATRIX_KT_CPU_THREADS:-14}" \
+      "${case_root}" ktransformers "${KT_PY}" "${KT_ENV}" 30405 \
+      "OMP_NUM_THREADS=${MATRIX_KT_CPU_THREADS:-14}" \
+      "MKL_NUM_THREADS=${MATRIX_KT_CPU_THREADS:-14}" -- \
       taskset -c 0-13 "${KT_PY}" -m sglang.launch_server \
       --model-path "${MODEL}" --host 127.0.0.1 --port 30405 --tp-size 1 \
       --context-length "${context}" --max-running-requests "${max_running}" \
@@ -363,7 +433,8 @@ run_kt_workload() {
       --chunked-prefill-size "${max_batched}" --max-prefill-tokens "${max_batched}" \
       --schedule-policy fcfs --stream-interval 1 --random-seed 20260823 \
       --trust-remote-code --kt-weight-path "${MODEL}" --kt-method BF16 \
-      --kt-cpuinfer 14 --kt-threadpool-count 1 --kt-numa-nodes 0 \
+      --kt-cpuinfer "${MATRIX_KT_CPU_THREADS:-14}" \
+      --kt-threadpool-count 1 --kt-numa-nodes 0 \
       --kt-num-gpu-experts "${gpu_experts}" \
       --kt-expert-placement-strategy frequency --init-expert-location "${frequency}" \
       --kt-max-deferred-experts-per-token 0 --kt-gpu-prefill-token-threshold 0 \
@@ -490,7 +561,10 @@ if [[ ! -f "${matrix_config_snapshot}" ]]; then
 fi
 git -C "${REPO_ROOT}" status --short \
   >"${RUN_ROOT}/provenance/git_status.resume.$(date -u +%Y%m%dT%H%M%SZ).txt"
-prepare_plans
+if contains_csv ours "${SYSTEM_FILTER}" \
+    || contains_csv ktransformers "${SYSTEM_FILTER}"; then
+  prepare_plans
+fi
 
 total_failures=0
 for arm in native_all_gpu native_pinned_uva native_copy_on_forward; do

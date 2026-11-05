@@ -1,0 +1,399 @@
+%%
+%% AdaptMoe Chinese draft formatted for anonymous EuroSys review.
+%% Compile this Chinese version with XeLaTeX.
+%% EuroSys 2027 permits at most 12 pages of technical content;
+%% references may use additional pages.
+%%
+\documentclass[sigplan,review,anonymous]{acmart}
+
+\usepackage{iftex}
+\ifXeTeX
+  \usepackage{xeCJK}
+  \IfFontExistsTF{Noto Serif CJK SC}
+    {\setCJKmainfont[AutoFakeBold=2.2]{Noto Serif CJK SC}}
+    {\IfFontExistsTF{FandolSong-Regular}
+       {\setCJKmainfont[AutoFakeBold=2.2]{FandolSong-Regular}}
+       {\setCJKmainfont[AutoFakeBold=2.2]{SimSun}}}
+  \IfFontExistsTF{Noto Sans CJK SC}
+    {\setCJKsansfont[AutoFakeBold=2.2]{Noto Sans CJK SC}}
+    {\IfFontExistsTF{FandolHei-Regular}
+       {\setCJKsansfont[AutoFakeBold=2.2]{FandolHei-Regular}}
+       {\setCJKsansfont[AutoFakeBold=2.2]{Microsoft YaHei}}}
+  \XeTeXlinebreaklocale "zh"
+  \XeTeXlinebreakskip = 0pt plus 1pt
+\else
+  \PackageError{AdaptMoe}{The Chinese draft requires XeLaTeX}
+    {Compile with XeLaTeX. Translate the paper before using pdfLaTeX.}
+\fi
+
+\settopmatter{printfolios=true,printacmref=false}
+\setcopyright{none}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\renewcommand{\abstractname}{摘要}
+\pagestyle{plain}
+
+%% Replace these placeholders with the metadata supplied by EuroSys
+%% when preparing the camera-ready version.
+\acmConference[EuroSys]{European Conference on Computer Systems}{2027}{Anonymous submission}
+
+\begin{document}
+
+\title[AdaptMoe]{AdaptMoe：基于稳定虚拟地址与 KV--专家内存弹性的阶段感知 MoE 推理系统}
+
+\author{Anonymous Author(s)}
+\affiliation{%
+  \institution{Anonymous Institution}
+  \country{Anonymous}
+}
+
+\begin{abstract}
+混合专家（MoE）大模型的参数规模通常超过单块 GPU 的内存容量，而随请求并发度和上下文长度增长的 KV cache 会进一步压缩可用于专家权重的空间。与此同时，推理的两个阶段具有不同的访存特征：prefill 阶段具有较高的批内权重复用率，适合在 GPU 本地执行；decode 阶段的专家激活较为稀疏，直接访问主机内存可以避免搬运未使用的专家权重。现有卸载方案难以同时利用这两种特征：动态迁移权重可能改变算子使用的虚拟地址，从而使已捕获的 CUDA Graph 失效；静态划分 GPU 内存则难以适应 KV cache 随负载产生的容量变化。
+
+本文提出 \textbf{AdaptMoe}，一种采用稳定参数虚拟地址（Invariant Parameter VA）和 KV--专家内存弹性的阶段感知 MoE 推理系统。AdaptMoe 面向阶段同质的 continuous batching：请求可以连续到达并动态组批，但每次模型前向只包含 prefill 或 decode 请求。系统将算子使用的虚拟地址与底层物理内存解耦，在保持 Parameter VA 不变的情况下，为两个阶段分别捕获 CUDA Graph。系统还定义了一组离散的配置档（Plan Class），每个配置档对应特定的 GPU 常驻专家集合和 KV cache 容量，并在调度安全点调整物理页帧的用途。
+
+我们在单张 NVIDIA RTX 5090 上使用 DeepSeek-V2-Lite-Chat 和 Qwen3-30B-A3B-FP8 进行评测。在卸载量相同且生成结果一致的配置下，AdaptMoe 相比原生 UVA 路径获得 $1.33\times$--$2.02\times$ 的 TPOT 加速；阶段专用 CUDA Graph 使 prefill 和 decode 延迟最高分别降低 $48.1\%$ 和 $79.1\%$。在动态内存压力测试中，系统能够在多个配置档之间扩容，页表覆盖率保持为 $100\%$，且未触发 CUDA Graph 重新捕获。这些结果表明，稳定虚拟地址可以支持阶段特化的数据路径，并允许专家权重与 KV cache 共享有限的 GPU 内存。
+\end{abstract}
+
+\ccsdesc[500]{Computer systems organization~Heterogeneous (hybrid) systems}
+\ccsdesc[500]{Software and its engineering~Virtual memory}
+\ccsdesc[300]{Computing methodologies~Machine learning}
+
+\keywords{混合专家模型，MoE 推理，虚拟内存，CUDA Graph，KV cache，异构内存}
+
+\maketitle
+
+\section{引言}
+
+大语言模型（LLM）推理同时受到 GPU 内存容量和互连带宽的限制。混合专家（MoE）模型将 Transformer 的稠密前馈网络（FFN）替换为多个专家，并通过 $\text{Top}\text{-}k$ 路由为每个 token 选择少量专家。虽然这种结构限制了每个 token 的计算量，但未激活专家的参数仍需存放在可访问的内存中。与此同时，KV cache 的容量随上下文长度和并发请求数增长，并与专家权重共享有限的 GPU 内存。保留更多本地专家会减少 KV cache 可用空间并限制并发度；为 KV cache 预留过多空间则会增加专家卸载量和跨设备访问开销。因此，静态内存划分难以同时适应长短请求混合和突发负载。
+
+当模型无法完全放入单块 GPU 时，常见做法是将部分专家放入主机内存。显式主机到设备拷贝（H2D copy）在专家执行前将权重传入 GPU，能够利用 GPU 本地内存带宽，但动态路由可能产生无效预取和额外传输。\textbf{基于统一虚拟寻址（UVA）的远程访问}允许 GPU 经 PCIe 或 NVLink 读取主机锁页内存，从而避免预先搬运完整权重，但其性能受到互连时延和带宽限制。统一虚拟内存（UVM）的按需分页还可能引入缺页处理、隐式迁移和 TLB 失效开销，增加请求延迟的波动。
+
+显式复制与远程访问的相对收益取决于推理阶段。在 \textbf{prefill 阶段}，一个批次包含较多输入 token，激活专家的覆盖率和权重复用率较高，权重传输开销可以由批内计算分摊。在自回归 \textbf{decode 阶段}，每一步只处理少量 token，专家访问更加稀疏；此时，搬运完整专家权重可能比按需远程读取产生更多互连流量。因此，始终复制或始终远程访问都可能在某一阶段产生额外开销。现有的阶段解耦方案通常面向多节点部署，而单 GPU 实例仍需要能够在不改变算子接口的情况下切换数据路径。
+
+现有 continuous batching 运行时采用不同的 P/D 组批策略。vLLM V1 在条件允许时默认启用 chunked prefill，并将 prefill chunk 与待处理的 decode 请求共同组批\footnote{vLLM, ``Chunked Prefill,'' \url{https://docs.vllm.ai/en/stable/configuration/optimization/\#chunked-prefill}.}；SGLang 则将 mixed chunking 作为可选功能，其 \texttt{--enable-mixed-chunk} 默认关闭\footnote{SGLang, ``Server Arguments,'' \url{https://docs.sglang.io/docs/advanced_features/server_arguments\#optimizationdebug-options}.}。因此，mixed P/D batching 并不是 continuous batching 的必要条件。AdaptMoe 面向阶段同质的执行模式：系统继续接收新请求并动态组成 batch，但一次模型前向及其 CUDA Graph 重放只执行 prefill 或 decode。该选择使两个阶段能够使用不同的参数映射，同时保留在线请求调度能力。
+
+CUDA Graph 进一步限制了数据路径的动态调整。它通过重放预先捕获的执行流减少 kernel launch 和主机调度开销，对单步计算时间较短的 decode 尤为重要。但图中使用的张量地址和相关执行资源必须在重放时保持有效。若卸载方案在运行时重新分配张量或替换参数指针，系统需要重新捕获 CUDA Graph，或者回退到 eager 执行。本文由此关注以下问题：\textbf{系统能否保持算子使用的参数虚拟地址不变，同时根据推理阶段调整权重的物理驻留位置和访问路径？}
+
+为此，本文提出 \textbf{AdaptMoe}，一种基于稳定虚拟地址和 GPU 内存弹性的阶段感知 MoE 推理系统。AdaptMoe 在阶段同质的 batch 边界选择数据路径，并为受管专家权重保留固定的参数虚拟地址（Parameter VA）。在 prefill 阶段，Parameter VA 映射到 GPU 本地内存，MoE 算子从本地权重执行计算；在 decode 阶段，系统在不修改参数指针的情况下更新底层页表，使部分专家映射到主机锁页内存。decode CUDA Graph 因而可以通过相同的 Parameter VA 访问本地或远程专家。
+
+固定的虚拟地址还允许专家权重和 KV cache 在不同配置档之间共享 GPU 物理内存。需要区分两类状态变化：在同一配置档内，P/D 切换只改变 Parameter VA 的页表视图，不释放 prefill 使用的共享 GPU backing；只有 KV cache 需求触发配置档切换时，系统才回收部分 GPU 常驻专家的专属页帧，并将其分配给 KV cache。负载下降时，系统执行相反的跨档位转移。状态迁移在执行流排空后的调度安全点提交，参数指针在此过程中保持不变。
+
+我们在单张 NVIDIA RTX 5090 上使用 DeepSeek-V2-Lite-Chat 和 Qwen3-30B-A3B-FP8 进行端到端实验与微基准测试。在卸载量相同且生成结果一致的配置下，AdaptMoe 相比原生 UVA 路径获得 \textbf{$1.33\times$--$2.02\times$} 的 TPOT 加速。
+
+\textbf{本文的核心贡献概括如下：}
+
+\begin{enumerate}
+  \item \textbf{阶段感知的稳定虚拟地址抽象：} 面向阶段同质的 continuous batching，将参数虚拟地址与物理驻留位置解耦，使 prefill 能够使用 GPU 本地权重，而 decode 可通过相同地址访问本地或主机内存中的专家，并复用预先捕获的 CUDA Graph。
+  \item \textbf{事务化的双页表切换机制：} 设计双页表切换、批量页表更新和差集同步机制，在调度安全点完成跨物理介质的映射更新。
+  \item \textbf{KV--专家联合内存管理：} 将 KV cache 配额与专家驻留配置绑定，并在离散配置档之间事务化转移 GPU 物理页，以支持不同并发度和上下文长度下的内存调整。
+\end{enumerate}
+
+\section{背景与挑战}
+
+\subsection{MoE模型及其稀疏执行特征}
+
+混合专家（Mixture-of-Experts，MoE）模型通过稀疏路由扩展参数容量，同时限制每次前向计算的激活参数量。在典型的 MoE 层中，路由器根据 token 的隐层表示，从候选集合中选择少量 $\text{Top}\text{-}k$ 专家。模型的总参数量随专家数量增加，但单个 token 的计算工作集只包含被选中的专家。因此，MoE 在一定程度上解耦了模型容量与单步浮点运算量（FLOPs）。
+
+计算稀疏性并不意味着所有专家都能从内存中移除。未被当前 token 激活的专家虽然不参与本次计算，其参数仍需保存在 GPU 或主机内存中。推理运行时还需要为 KV cache、激活值和算子临时工作区预留 GPU 内存。随着上下文长度和并发请求数增加，KV cache 可能耗尽剩余容量，并触发请求抢占或内存分配失败。因此，MoE 推理需要在专家本地驻留和上下文容量之间进行权衡。
+
+MoE 的专家访问模式还具有阶段差异。在 prefill 阶段，批量处理输入序列通常会覆盖更多专家，并在批内重复使用部分权重；在 decode 阶段，每一步只生成一个 token，单步访问的专家集合较小。单一的数据路径难以同时适配这两种访存模式，也无法根据 KV cache 需求调整专家的本地驻留规模。
+
+\subsection{专家卸载、远程访问与UVM机制}
+
+当 GPU 无法容纳全部模型参数时，现有系统通常将部分专家放入主机内存，并通过显式复制或远程访问执行计算。显式卸载在算子执行前将目标专家传入 GPU，使后续计算能够使用 GPU 本地内存带宽，并可通过异步执行重叠部分通信与计算。不过，传输完整专家权重可能放大互连流量；选择性预取则依赖对后续路由结果的预测。
+
+跨互连远程访问（Direct Remote Access）允许 GPU 算子读取主机内存中的专家权重，因而不需要预先传输完整的候选专家集合。其互连流量取决于实际激活的专家及其访存范围，适合访问集合较小的 decode 阶段。但 PCIe 带宽低于 GPU 本地内存带宽，访问时延也更高；当 prefill 批次包含大量 token 时，远程访问更容易受到互连带宽限制。由此，显式复制更适合权重复用率较高的阶段，而远程访问更适合激活较稀疏且难以预取的阶段。
+
+统一虚拟内存（UVM）维护跨设备页表映射，并通过缺页处理、访问计数器和迁移策略实现按需分页。对于 MoE 推理，缺页处理和隐式迁移可能阻塞请求关键路径，通用页面迁移粒度也未必与专家访问范围匹配。因此，本文采用显式管理的映射切换，以减少不可预测的运行时迁移。
+
+\subsection{AdaptMoe 的设计动机}
+
+上述观察表明，MoE 推理系统需要同时支持\textbf{阶段特化的数据路径}和\textbf{可调整的 GPU 内存划分}。AdaptMoe 的设计围绕以下两个目标展开：
+
+\textbf{在固定虚拟地址上切换数据路径：} AdaptMoe 保持上层算子使用的 Parameter VA 不变，并为 prefill 和 decode 建立不同的物理映射。prefill 将所需权重放入 GPU 本地内存，并使用专用的 CUDA Graph；decode 则通过相同的 Parameter VA 访问本地或主机内存中的专家。
+
+\textbf{联合调整专家驻留和 KV cache 容量：} 系统在预留的虚拟地址空间内管理 KV cache，并将 GPU KV 配额与专家放置配置关联。上下文需求增加时，运行时卸载部分 GPU 专家，并将释放的物理页用于 KV cache；负载下降时，系统回收空闲 KV 页，并恢复部分本地专家。
+
+AdaptMoe 将稳定虚拟地址、阶段双页表、阶段专用 CUDA Graph 和 KV--专家联合内存管理组合在同一运行时中。系统在不修改模型参数指针的情况下切换物理映射，并根据当前配置复用已经捕获的执行图。
+
+\subsection{面向阶段感知 MoE 推理的系统挑战}
+
+实现上述机制需要解决三个问题：
+
+\textbf{物理后备的确定性回收。} 通用页面置换通常以物理页或更大的共享分配单元为粒度，而一个专家的张量可能分布在多个内存块中。即使部分页面已经迁移到主机内存，共享同一分配单元的其他页面仍可能阻止 GPU 物理后备被释放。这样得到的零散空间无法立即分配给 KV cache。系统需要使专家权重具有明确的物理所有权和对齐边界，才能在卸载后确定性地回收其页帧。
+
+\textbf{CUDA Graph 复用与页表更新开销。} decode 依赖预先捕获的 CUDA Graph 减少 kernel launch 和主机调度开销，因此图中使用的虚拟地址和张量句柄必须保持有效。另一方面，prefill 与 decode 之间的数据路径切换需要更新底层映射。如果每次切换都逐页重写叶级页表项（PTE）并分别刷新 TLB，驱动调用和同步开销可能抵消阶段特化带来的收益。系统需要在保持 Parameter VA 不变的同时批量更新映射。
+
+\textbf{动态负载下的扩缩容时机。} 在线请求的输入和输出长度通常不可预知，KV cache 需求会随活跃请求集合变化。扩容过晚可能触发请求抢占或内存分配失败；扩容过早则会提前卸载本地专家并增加远程访问开销。因此，控制器需要在容量风险和专家访问性能之间选择切换时机，并避免频繁往返切档。
+
+\section{设计}
+
+AdaptMoe 的设计原则是将参数虚拟地址与物理驻留位置解耦，使系统能够在复用 CUDA Graph 的同时调整 MoE 参数的数据路径和 GPU 内存分配。本节首先介绍稳定虚拟地址和阶段特化的数据路径（\S{}3.1），随后说明阶段边界处的映射切换（\S{}3.2）、基于离散配置档的差集事务（\S{}3.3），以及专家驻留与 KV cache 容量的联合调整机制（\S{}3.4）。
+
+\subsection{稳定虚拟地址与阶段特化数据路径}
+
+AdaptMoe 将模型算子使用的逻辑地址与底层物理存储介质解耦，并在进程生命周期内保持参数虚拟地址（Parameter VA）不变。系统在该地址空间上分别建立适合 prefill 和 decode 的物理映射，从而避免因替换参数指针而重新捕获 CUDA Graph。
+
+\textbf{固定的内存对象。} 在引擎初始化阶段，AdaptMoe 为受管专家创建四类内存对象：供融合 MoE 算子读取的 Parameter VA、用于写入权重的 Upload VA、在主机内存中保存完整专家权重的锁页源缓冲区（Pinned Host Source），以及供 prefill 路径复用的共享 GPU backing pool。Parameter VA 和 Upload VA 的地址范围在运行期间保持不变。每个配置档还确定一组具有专属 GPU backing 的常驻专家，以及一组在 decode 阶段从主机访问的卸载专家。
+
+\textbf{prefill 本地路径。} prefill 批次通常包含较多 token，适合在 GPU 本地复用专家权重。常驻专家继续使用其专属 GPU backing；对于当前配置档中的 decode 卸载专家，系统将 Parameter VA 映射到共享 GPU backing pool，而不指向主机内存。共享池在非重叠的专家执行之间复用，其容量由该配置档中同时执行的卸载专家工作集决定，而不是所有卸载专家权重的总量。系统在启动或配置档切换时固定专家的源地址、共享槽位和搬运顺序。
+
+对于卸载专家，Upload VA 和 Parameter VA 映射到共享池中的同一组物理页，但承担不同功能：CUDA Graph 先通过 Upload VA 写入当前专家的权重，再由 MoE kernel 通过 Parameter VA 读取。数据依赖保证共享槽位只在前一次计算结束后被覆盖。系统将搬运和计算序列捕获为 prefill CUDA Graph，从而避免在每次前向执行中申请临时显存或重新计算地址。该机制不减少实际传输的权重总量，其作用是以一个持久的、有限大小的 GPU 工作集执行 prefill。
+
+\textbf{decode 远程路径。} 自回归 decode 每步处理的 token 数量较少，单步激活的专家集合也较小。常驻专家的 Parameter VA 仍指向其专属 GPU backing；卸载专家的 Parameter VA 则改为指向主机锁页内存。decode CUDA Graph 不包含显式权重复制节点，硬件 MMU 根据页表选择本地或远程访问路径。此时，prefill 共享 GPU backing pool 进入 parked 状态：其物理页继续保留，但不参与 decode 访存，也不会在同一配置档内被 KV cache 分配器复用。
+
+\textbf{离线专家放置。} AdaptMoe 不提出新的专家放置算法。部署前，系统使用与评测请求相互独立的历史请求轨迹执行一次离线校准，并统计各 MoE 层中每个专家接收的 token 数量。每个配置档给定第 $\ell$ 层可在 GPU 中常驻的专家数量 $r_\ell$；系统选择该层在校准轨迹中访问频率最高的 $r_\ell$ 个专家，其余专家在 decode 阶段使用主机路径。该校准是一次性离线过程，生成的专家排序和各配置档的常驻集合在一次实验运行期间保持不变。稳定 Parameter VA、阶段映射切换和 KV--专家物理页调整只要求输入一个确定的常驻集合，并不依赖上述排序方法。
+
+AdaptMoe 采用逐层放置，而不是卸载若干完整层。整层卸载会使目标层的所有专家访问都经过主机路径，并可能在并发度增加时集中消耗互连带宽；逐层放置则在相同显存预算下，根据离线排序在各层保留部分专家。若实际请求分布偏离校准轨迹或专家访问接近均匀，静态放置带来的本地命中收益可能下降，但不会影响推理正确性、稳定地址映射或 KV cache 扩缩容。在线更新专家排序和运行期重新选择专家不在本文范围内。评估部分比较逐层放置与整层卸载在相同卸载容量下的吞吐扩展性。
+
+两条路径使用相同的 Parameter VA。prefill 将所有待执行专家导向 GPU backing，其中卸载专家复用持久共享池；decode 将卸载专家导向主机页，同时保留共享池的物理分配。因而，同一配置档内的阶段切换不改变 GPU 物理内存所有权。
+
+\subsection{双路径物理映射与阶段边界切换机制}
+
+AdaptMoe 支持连续请求准入和动态 batch size，但要求每次模型前向中的请求属于同一推理阶段。当 prefill 和 decode 请求同时就绪时，底层推理引擎将它们组成不同的阶段同质 batch；两个 batch 可以在连续调度轮之间交替，但不会出现在同一次 forward 或 CUDA Graph 重放中。AdaptMoe 根据当前 batch 的阶段选择相应映射；连续执行相同阶段时保持当前映射，只有下一批次的阶段发生变化时才执行切换。
+
+这里的“阶段边界”是相邻阶段同质 batch 之间的调度边界，而不是所有在线请求共同完成 prefill 或 decode 的全局边界。若系统在该边界重新构建完整映射，逐页更新和 TLB 失效会增加转换开销。AdaptMoe 因此预先建立两条物理映射路径，并在必要时批量重定向页表。两条路径共享同一虚拟地址范围，使预先捕获的 CUDA Graph 可以继续使用原有参数指针。
+
+系统为当前配置档预构建两套互斥的物理映射：
+
+\begin{itemize}
+  \item \textbf{prefill 本地视图：} 常驻专家映射到专属 GPU backing；decode 卸载专家映射到共享 GPU backing pool。执行每个卸载专家前，图中的 copy 节点先将其权重写入对应共享槽位。因此，prefill kernel 访问的 Parameter VA 均由 GPU 物理页提供后备。
+  \item \textbf{decode 混合视图：} 常驻专家保持专属 GPU backing，卸载专家映射到主机锁页内存（Host Pinned Memory）。共享 GPU backing pool 保持分配但不映射到 decode 的活动专家访问路径。
+\end{itemize}
+
+两套映射覆盖相同的 Parameter VA 范围。阶段切换不修改上层 MoE kernel 使用的张量指针，也不调用 GPU 物理内存分配器。
+
+重放 CUDA Graph 前，调度器检查运行阶段、批处理张量形状、专家放置配置、虚拟地址范围和映射版本。只有这些状态与图捕获时记录的元数据一致，系统才提交图重放；否则，本次执行被拒绝。该检查用于避免在映射更新未完成或配置不匹配时访问错误的物理页。
+
+AdaptMoe 将映射更新限制在阶段边界，并按以下步骤切换：
+
+\begin{enumerate}
+  \item \textbf{排空管线：} 调度器暂停提交新任务，并等待在途传输和计算完成，使受管 VA 不再被访问。
+  \item \textbf{锁定状态：} 获取映射互斥锁，并阻止控制平面并发修改专家配置。
+  \item \textbf{切换页表：} 批量修改受管区域的页目录项（Page Directory Entries），避免逐一重建叶级映射。
+  \item \textbf{更新地址缓存：} 批量提交 TLB 失效操作并执行内存屏障，使新映射对后续 kernel 可见。
+  \item \textbf{提交目标阶段：} 更新阶段标识和映射版本；检查通过后，重放目标阶段的 CUDA Graph。
+\end{enumerate}
+
+在配置档保持不变时，P/D 切换只替换卸载专家的页表视图。常驻专家的专属 GPU backing 和 prefill 共享 GPU backing pool 始终保持分配，KV cache 配额也保持不变。系统从 decode 返回 prefill 时，只需将卸载专家的 Parameter VA 指回共享池；权重由已经捕获的 copy 节点按既定顺序写入，无需重新申请 GPU 物理页。
+
+只有 KV cache 压力触发配置档变化时，系统才改变物理页所有权。该宏观操作在调度安全点执行：更高 KV 档位回收差集中常驻专家的专属 GPU backing，并将释放的页帧划给 KV cache；更低 KV 档位则先回收空闲 KV 页，再恢复目标常驻专家。parked 的 prefill 共享池不参与同一档位内的 KV 扩缩容。
+
+\begin{table*}[t]
+  \centering
+  \small
+  \setlength{\tabcolsep}{5pt}
+  \caption{阶段切换与配置档切换中的 GPU 物理内存生命周期。表中的“卸载专家”指当前配置档下在 decode 阶段从主机访问的专家。}
+  \label{tab:memory-lifecycle}
+  \begin{tabular}{p{0.12\textwidth}p{0.28\textwidth}p{0.20\textwidth}p{0.16\textwidth}p{0.14\textwidth}}
+    \toprule
+    状态 & Parameter VA 的物理后备 & prefill 共享 GPU backing & 物理页所有权 & 是否分配/释放物理页 \\
+    \midrule
+    Prefill & 常驻专家指向专属 GPU 页；卸载专家指向共享 GPU 页 & 活动；权重在使用前写入共享槽位 & Expert & 否 \\
+    Decode & 常驻专家指向专属 GPU 页；卸载专家指向主机锁页 & Parked；保持分配但不参与访问 & Expert reserve & 否 \\
+    Resize 准备 & 旧配置的映射继续有效；目标差集尚未发布 & 旧池保持有效；准备目标配置元数据 & Frozen & 仅准备目标差集 \\
+    Resize 提交 & 切换到目标配置的 prefill/decode 视图 & 按目标配置继续保留 & Expert/KV 重新记账 & 是，仅在此处执行 \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\subsection{固定配置档与专家差集事务}
+
+运行期间任意改变专家放置会引入物理内存分配、页表重建和 CUDA Graph 重新捕获等开销。为限制配置空间，AdaptMoe 预先定义有限数量的配置档（Plan Class）。每个配置档明确包含四项资源：GPU 常驻专家集合、decode 卸载专家集合、prefill 共享 GPU backing pool，以及 KV cache 物理配额；系统还为其捕获对应的 prefill 与 decode CUDA GraphExec。不同配置档共享 Parameter VA、Upload VA 和主机权重源，但具有不同的 GPU 物理页预算。
+
+系统根据最大配置档为每个专家保留固定的逻辑槽位（Slot Envelope），使所有配置档使用相同的虚拟地址布局。逻辑槽位本身不要求为每个专家分配一份 GPU 物理页：常驻专家绑定专属 GPU backing；decode 卸载专家在 prefill 视图中绑定共享池槽位，在 decode 视图中绑定主机页。切换配置档时，系统更新专属页分配、共享槽位计划和页表绑定，而 Parameter VA 保持不变。
+
+切换前，系统比较当前配置档与目标配置档，并将专家分为三个互斥集合：
+
+\begin{itemize}
+  \item \textbf{保留专家集：} 同时存在于当前配置档和目标配置档。其 GPU 物理页保持不变，不发生数据传输。
+  \item \textbf{新增常驻专家集：} 在目标配置档中恢复 GPU 常驻。系统为其分配专属 GPU backing 并载入权重。
+  \item \textbf{新增卸载专家集：} 在目标配置档中不再常驻 GPU。系统在事务提交后回收其专属 GPU backing，并将其加入目标配置的共享槽位计划和主机映射。
+\end{itemize}
+
+系统复用保留专家集的专属物理页，只为新增常驻专家分配并载入权重，并在事务提交后释放新增卸载专家的专属物理页。prefill 共享池作为目标配置的一部分持续存在，不会因为系统进入 decode 而被释放。与重建整个会话相比，差集更新减少了需要分配、传输和修改映射的数据量。
+
+配置档切换是低频操作，只在调度安全点（Scheduler Quiescent Point）执行。用户态运行时将跨层专家变更封装为一个批量差集事务，并通过驱动的 \texttt{BEGIN}、\texttt{COMMIT} 和 \texttt{ABORT} 接口执行重绑定与容量调整（\texttt{REBIND}/\texttt{RESIZE}）。在 \texttt{COMMIT} 之前，当前配置档保持可用；提交成功后，系统更新活动配置档、映射版本和 GraphExec 路由指针。
+
+UVM 通过缺页处理和驱逐策略调整页面驻留，但数据迁回主机并不一定立即释放其 GPU 物理分配单元。当不同专家的张量共享同一 VA block 或粗粒度物理分配单元时，迁移部分页面可能留下外部碎片，无法形成可供 KV cache 使用的连续物理容量。
+
+AdaptMoe 将常驻专家的专属 backing 组织为互斥、定长对齐且具有唯一物理所有权的单元（Envelope）。逻辑槽位在所有配置档中保留相同的 VA 范围。当常驻专家被移出目标配置档时，系统主动解绑其专属页的 PTE，更新页面追踪状态，提交 TLB 失效，并通过 \texttt{RESIZE} 释放对应物理页。这些专属页随后进入可用 GPU 内存池，可分配给 KV cache 或其他常驻专家。该回收过程不包括仍由目标配置保留的 prefill 共享池。
+
+专家重新成为 GPU 常驻专家时，运行时为其 Envelope 分配专属物理页，载入权重，并绑定到原有虚拟地址。Parameter VA、GraphExec 和逻辑槽位不发生变化；新旧配置档共有的常驻 Envelope 继续复用原有物理页。因此，Envelope 机制为跨配置档转移的专属 backing 提供明确回收边界，而持久共享池保证频繁的 P/D 切换不进入物理分配路径。
+
+\subsection{KV cache 与专家联合配置档}
+
+配置档和差集事务限定了专家放置状态及其切换方式。对任一活动配置档，GPU 内存预算可写为
+
+\begin{equation}
+  M_{\mathrm{GPU}} = M_{\mathrm{resident}} + M_{\mathrm{prefill\mbox{-}shared}} + M_{\mathrm{KV}} + M_{\mathrm{runtime}},
+\end{equation}
+
+其中四项分别表示常驻专家的专属 backing、持久 prefill 共享池、KV cache 配额和运行时工作区。同一配置档内的 P/D 切换不改变任何一项；跨配置档切换主要在 $M_{\mathrm{resident}}$ 与 $M_{\mathrm{KV}}$ 之间转移物理页。共享池的大小由目标配置的最大同时执行工作集预先确定，不会在每次阶段切换时调整。
+
+初始化时，AdaptMoe 为 KV block 预留最大虚拟地址范围 $[0,U)$。当前配置将前缀 $[0,T)$ 绑定到 GPU 物理页，其余区间 $[T,U)$ 保留在主机侧。扩缩容只改变物理页的归属和映射，不改变 KV block 的虚拟基地址，因此已有 Block Table 和注意力 kernel 使用的地址保持有效。
+
+KV 内存管理器维护三个互斥队列：
+
+\begin{itemize}
+  \item \textbf{GPU-free：} 已绑定 GPU 物理页、可分配给新 token 的空闲 block；
+  \item \textbf{GPU-backup：} 已绑定 GPU 物理页但暂不参与常规分配的保留 block，用于处理短期容量增长；
+  \item \textbf{CPU-offline：} 当前配置下未绑定 GPU 物理页的 block。
+\end{itemize}
+
+系统将 GPU 常驻 KV 容量限制为预注册的递增集合 $\mathcal{K}=\{K_1,K_2,\ldots,K_n\}$。每个档位将一个 KV 物理配额与一个完整的专家配置绑定，包括常驻集合、卸载集合和 prefill 共享池计划。增加 KV 容量需要将更多专家从专属 GPU backing 转为 decode 主机映射；减少 KV 容量则允许更多专家恢复 GPU 常驻。控制器只在这些离散档位之间切换。
+
+\textbf{非对称扩缩容控制。} 内存不足可能导致请求抢占或执行失败，而提前卸载专家主要增加访问时延。AdaptMoe 因而对扩容采用较短的触发路径，对缩容采用滞后和最短驻留时间。在每个有效调度步结束时，控制器计算 KV block 需求：
+
+\begin{equation}
+  R = \max(A, P) + B + E
+\end{equation}
+
+其中，$A$ 是活跃请求当前占用的 block 数量，$P$ 是等待队列的预测需求，$B$ 是备用 block 水位，$E$ 是由正向预测误差的指数加权移动平均（EWMA）和安全余量组成的误差项。控制器采用以下两条路径。
+
+\textbf{扩容路径。} 出现以下任一事件时，控制器触发扩容：(1) GPU-free 耗尽并开始使用 GPU-backup；(2) 内存不足触发请求抢占；(3) $R$ 超过高水位；或 (4) $R>T$。系统取消待处理的缩容，将 \texttt{low\_streak} 置零，并选择能够覆盖目标需求的最小档位：
+
+\begin{equation}
+  T^{+} = \min \left\{ K \in \mathcal{K} \mid K \ge \max(g \cdot T, R) \right\}
+\end{equation}
+
+其中 $g\ge2$ 是容量增长因子。跨越多个档位的扩容被拆分为预定义的事务链，并依次提交，使每次转移都对应一个已注册并验证的配置。
+
+\textbf{缩容路径。} 缩容目标是当前档位的直接前驱 $T^-$，待回收范围为尾部区间 $(T^-,T]$。系统使用最高活动 block 索引 $M=\max\{i\mid\operatorname{ref\_cnt}(i)>0\}$ 判断该区间能否释放。缩容需要同时满足：(1) 本轮调度了有效 token；(2) $R\le T^-$；(3) $M\le T^-$；(4) 当前档位已运行至少 $\tau_{\mathrm{dwell}}$；以及 (5) 不存在待处理的扩容、GPU-backup 消耗或请求抢占事件。当 \texttt{low\_streak} 达到 $\Theta_{\mathrm{low}}$ 后，控制器生成指向 $T^-$ 的待提交缩容。任一条件失效都会将计数器清零并取消该提议。
+
+\textbf{调度安全点。} 控制器在每轮结束时计算决策，但只在调度安全点执行物理切换。此时，前一次模型执行已经返回，CUDA Graph 重放结束，GPU 执行流已经排空，且不存在在途批次。
+
+\textbf{扩容时序。} 扩容遵循“先释放专属专家页，再增加 KV 配额”的顺序。系统首先准备卸载更多专家的目标配置，并为新增卸载专家生成 prefill 共享槽位计划和 decode 主机映射。驱动随后回收差集中常驻专家的专属 GPU backing；已 parked 的 prefill 共享池不在此步骤中释放。内存管理器确认专属页已回收后，锁定区间 $[T,T^+)$，完成所需的物理页绑定和数据迁移，将这些 block 加入 GPU-free，并向调度器发布新容量。
+
+\textbf{缩容时序。} 控制器生成缩容提议后，将物理提交延迟到调度安全点。调度器重新读取 block pool 快照，并确认 $M_{\mathrm{commit}}\le T^-$ 且目标尾部所有 block 的引用计数均为零。如果等待期间有请求使用了该区间，事务中止。验证通过后，系统隔离尾部 block，完成必要的数据回写并将其转入 CPU-offline，随后把 GPU 配额降至 $T^-$。释放的物理页用于恢复目标配置中的专属专家 backing；目标配置的 prefill 共享池在提交后继续保留。
+
+新容量只在物理迁移和映射验证完成后对调度器可见，从而避免向尚未绑定的物理页分配 token。当前实现同步执行联合切档，因此切换期间会暂停调度。该实现将数据迁移和页表更新集中到低频安全点，并在切换完成后恢复对应配置档的 CUDA Graph 执行。
+
+\section{系统实现}
+
+AdaptMoe 基于 vLLM v1 引擎实现，并修改了开源的 NVIDIA Linux GPU 内核模块（\texttt{nvidia-uvm}）。原型包含约 4,200 行用户态 Python/C++ 代码和约 1,800 行内核态 C 代码。用户态运行时修改模型加载流程、\texttt{GPUModelRunner} 的 CUDA Graph 调度和 KV block 分配器；内核扩展提供稳定参数地址映射、双页表构建和页目录切换接口。
+
+\textbf{选择 UVM 而非 CUDA VMM。} AdaptMoe 扩展 UVM 并不是因为 UVM 天然具有更高性能，而是因为系统所需的跨 CPU/GPU 物理后备、页表状态追踪和进程生命周期管理已经由 UVM 驱动集中维护。公开的 CUDA VMM API 能够预留虚拟地址并显式映射物理内存，但不直接暴露多套并存 GPU 页表视图的构建，也不提供在调度安全点提交 PDE 级批量视图切换的接口。仅使用这些公共接口时，运行时需要协调多次映射操作、执行流排空、失败回滚、主机内存注册和分配器状态更新。AdaptMoe 复用 UVM 已有的每进程 CPU/GPU 映射、MMU tracker、同步和退出清理机制，并在其中加入双页表视图及事务化物理页重绑定。该选择减少了对底层内存管理机制的重复实现，但使当前原型依赖定制的 NVIDIA UVM 驱动，因而不适用于无法替换内核模块的部署环境。
+
+\subsection{内核驱动扩展与事务化 ABI}
+
+我们扩展了 \texttt{nvidia-uvm} 中的 \texttt{uvm\_va\_space} 和 MMU 状态追踪器，用于管理专家 Envelope 的 GPU 物理页及其生命周期。用户态通过新增的 \texttt{uvm\_static\_alias} ioctl 与驱动交互：
+
+\begin{itemize}
+  \item \textbf{注册映射（\texttt{MAP}、\texttt{SEAL}）：} \texttt{MAP} 将 Parameter VA、Upload VA 和主机源地址与物理槽位描述符关联；\texttt{SEAL} 冻结该关系，初始化页表追踪元数据，并生成映射版本号。
+  \item \textbf{阶段视图切换（\texttt{PARK}、\texttt{RESUME}）：} 两个接口只在预构建的 prefill 和 decode 页表视图之间切换。它们不申请、释放或转移 GPU 物理页；进入 decode 后，prefill 共享 GPU backing pool 仍保持分配。
+  \item \textbf{配置档切换（\texttt{RESIZE}）：} 该接口以两阶段提交方式执行低频配置档切换，也是运行期间唯一允许改变专家 backing 与 KV cache 之间物理页所有权的 ABI 操作。准备阶段构建目标差集的映射和元数据，提交阶段在安全点回收或恢复发生变化的常驻专家专属 backing；持久的 prefill 共享池不因 P/D 切换而进入回收路径。
+  \item \textbf{资源回收（\texttt{QUIESCED\_REMOVE}、\texttt{DESTROY}）：} 在调度安全点解绑指定物理页，并在服务退出时回收驱动会话。
+\end{itemize}
+
+\subsection{双页表切换与 Fail-Closed 图重放}
+
+\textbf{页目录项切换。} 对每个受管的 2 MiB 虚拟块，驱动预先构建两套由 4 KiB 页组成的叶级页表。prefill 视图将常驻专家映射到专属 GPU backing，并将 decode 卸载专家映射到持久共享 GPU pool；decode 视图保留常驻专家的专属映射，同时将卸载专家映射到主机锁页。执行 \texttt{PARK} 或 \texttt{RESUME} 时，驱动向 GPU 的拷贝/分派队列（Copy/Dispatch Ring）提交批量 MMU 指令，更新父级页目录项（PDE）的基址，并对受影响的地址范围执行批量 TLB 失效。该过程既不重建叶级 PTE，也不改变两类 GPU backing 的物理分配。
+
+\textbf{Fail-Closed 图重放。} 在 \texttt{FULL\_SEPARATE} 模式下，系统为不同配置档和 batch shape 分别捕获 prefill 与 decode CUDA Graph。每个图条目记录阶段类型、batch shape、配置档 ID、Parameter VA 指纹、会话句柄和映射版本。重放前，\texttt{GPUModelRunner} 将这些字段与驱动报告的当前状态进行比较。任一字段不匹配时，系统拒绝重放，而不自动回退到 eager 模式。用户态读写锁禁止图捕获或重放期间提交修改映射的 ioctl。
+
+\subsection{联合配置切换与实现范围}
+
+\textbf{KV--专家联合切换。} KV 分配器维护 \texttt{GPU-free}、\texttt{GPU-backup} 和 \texttt{CPU-offline} 三个队列。扩容时，运行时调用 \texttt{RESIZE} 切换到卸载更多专家的配置档；驱动仅回收从常驻集合移出的专家专属 GPU backing，在确认这些物理页已经解绑后，再将目标 KV block 绑定到 GPU 并加入 \texttt{GPU-free}。缩容时，分配器先隔离连续的空闲尾部 block，完成必要的数据迁移并降低 KV 配额，再用释放的物理页恢复目标配置中的常驻专家专属 backing。两个方向均保留目标配置所需的 prefill 共享池。
+
+\textbf{资源回收。} 服务退出时，AdaptMoe 按以下顺序释放资源：排空 GPU stream $\to$ 销毁 CUDA Graph 条目 $\to$ 注销 Upload VA 别名 $\to$ 调用 \texttt{QUIESCED\_REMOVE} 释放物理槽位 $\to$ 销毁 UVM 会话 $\to$ 解除 KV 虚拟地址映射。该顺序用于避免驱动释放仍可能被 GPU 访问的映射。
+
+\textbf{实现范围。} 当前原型运行在单机单 GPU 环境，并依赖定制的 NVIDIA UVM 驱动。系统支持请求连续到达、动态 batch size，以及 prefill 与 decode batch 在不同调度轮之间交替，但不支持在同一次 forward 或 CUDA Graph 重放中混合两类 token。原型尚未实现多 GPU 专家并行，也未实现与计算完全重叠的异步配置切换。
+
+\section{评估}
+
+\subsection{实验设置}
+
+\textbf{实验平台。} 实验在一个服务器节点上进行。节点包含一颗 Intel Xeon Gold 6530 处理器、14 个可用 vCPU、117 GiB 主机内存和一块 NVIDIA GeForce RTX 5090。GPU 配备 32 GB GDDR7 内存，运行时报告的可用容量为 32,607 MiB。所有模型均部署在单块 GPU 上，不使用张量并行（TP）或专家并行（EP）。
+
+\textbf{模型。} 我们使用两个开放权重的 MoE 模型：BF16 精度的 DeepSeek-V2-Lite-Chat 和 FP8 精度的 Qwen3-30B-A3B。前者用于端到端性能、阶段路径和专家集合切换实验。后者包含约 305 亿个参数，每个 token 激活约 33 亿个参数，用于评估 KV cache 压力变化下的专家驻留和多档位切换。两个模型具有不同的专家组织、参数精度和注意力实现。
+
+\textbf{工作负载与数据集。} 我们从 ShareGPT 多轮对话数据集中抽取请求，并构造五种输入--输出长度组合：Short 为 128--32 个 token，Ordinary 为 512--128 个 token，Medium 为 2,048--128 个 token，RAG 为 8,192--128 个 token，Long 为 512--512 个 token。Short 侧重固定开销，Medium 和 RAG 增加 prefill 与 KV cache 压力，Long 增加 decode 步数。实验使用多种并发配置，并报告请求吞吐量、token 吞吐量、首 token 延迟（TTFT）、每输出 token 时间（TPOT）、端到端延迟、prefill 时间、P$\rightarrow$D 切换时间、稳态 decode 延迟和配置档切换开销。
+
+\textbf{基线。} 我们比较以下权重驻留和专家卸载方案：
+
+\begin{itemize}
+  \item \textbf{vLLM-Mixed：} 使用 vLLM V1 默认的 chunked prefill 调度，将待处理的 prefill chunk 与 decode 请求共同组批。该基线不使用 AdaptMoe 的页表切换或阶段专用权重路径。
+  \item \textbf{vLLM-Separate：} 使用与 AdaptMoe 相同的阶段同质调度，每次 forward 只执行 prefill 或 decode。该基线使用原生权重数据路径，用于隔离阶段分离调度本身的影响。
+  \item \textbf{Native all-GPU/maximum-resident：} 使用原生 vLLM eager 路径。容量充足时，全部权重驻留 GPU；容量不足时，保留能够放入 GPU 的最大权重集合。该配置提供 GPU 本地执行参考。
+  \item \textbf{Native UVA：} 将卸载专家放入主机锁页内存，并由 GPU 经 PCIe 直接读取。prefill 和 decode 使用同一远程访问路径。
+  \item \textbf{Native copy：} 在执行专家计算前将权重从主机内存复制到 GPU 缓冲区，随后由 GPU kernel 读取本地权重。
+  \item \textbf{KTransformers：} 使用其 CPU--GPU 异构执行和专家放置机制。系统根据校准阶段的专家访问频率选择 GPU 常驻专家。我们测试 eager 和 CUDA Graph 配置，并增加一个与 AdaptMoe 使用相同专家坐标的配置，以控制专家选择差异。
+  \item \textbf{MoE-Infinity：} 使用公开实现的按需专家加载和缓存机制，在路由命中后检查缓存并按需读取主机端权重。
+\end{itemize}
+
+完整系统采用与 vLLM-Separate 相同的阶段同质调度，并启用稳定 Parameter VA、阶段专用数据路径和联合内存管理，以下记为 \textbf{AdaptMoe-Separate}。
+
+\subsection{专家卸载拓扑对并发扩展性的影响}
+
+实验 1 使用 Qwen3-30B-A3B-FP8，在近似相同的 GPU 内存释放量下比较两种专家卸载方式：
+
+\begin{itemize}
+  \item \textbf{逐层细粒度卸载：} 在 48 个 MoE 层中分别卸载 29 个低频专家，共释放 \textbf{6.12 GiB}；
+  \item \textbf{固定整层卸载：} 卸载前 11 个连续层中的全部专家，共释放 \textbf{6.19 GiB}。
+\end{itemize}
+
+两种配置的卸载量相差 0.07 GiB。二者均通过保持原始虚拟地址的受管 UVA 路径读取主机内存，并禁用 CUDA Graph、图编译优化和运行时显式 H2D copy。前向计算使用相同的底层实现。测试采用固定的 8-token 前缀请求集，并改变 batch size。两种配置在 3 个独立冷进程中交替执行，以降低系统时变因素的影响。
+
+batch size 为 1 时，两种卸载方式的 prefill 和 decode 吞吐差异分别为 4.2\% 和 0.6\%。当 $B=32$ 时，逐层卸载的 prefill 和 decode 吞吐分别为整层卸载的 \textbf{2.32$\times$} 和 \textbf{1.64$\times$}。结果显示，专家空间分布对低并发性能影响较小，但会影响较大 batch 下的吞吐扩展。
+
+整层卸载使目标层的所有专家访问都经过主机路径，因此高频专家也会持续消耗 PCIe 带宽。逐层卸载在每层保留高频专家，只将低频专家放入主机内存。在相近的内存释放量下，该放置方式减少了高并发时集中在少数层的远程访问。
+
+\subsection{端到端性能}
+
+本节包含两组实验。实验 2 分别测量 prefill 和 decode，以分析阶段特化路径的收益与切换开销；实验 3 测量不同 GPU 内存压力下的端到端性能和可服务容量。
+
+\textbf{实验 2：阶段性能。} 我们在单张 GPU 上部署 BF16 DeepSeek-V2-Lite-Chat，并比较 AdaptMoe、原生 vLLM、KTransformers 和 MoE-Infinity。五种请求的输入/输出 token 数分别为：Short 128/32、Ordinary 512/128、Medium 2,048/128、RAG 8,192/128，以及 Long 512/512。batch size 从 1 增加到 16。我们分别测量 prefill 延迟、P$\rightarrow$D 切换时间和稳态 decode 延迟。原生 vLLM 使用 all-GPU、pinned-UVA 和 copy-on-forward 路径；KTransformers 使用异构专家放置和 decode CUDA Graph；MoE-Infinity 使用按需专家缓存。
+
+阶段性能结果显示，AdaptMoe 的 prefill graph-copy 路径在测试配置中低于 KTransformers 和原生 vLLM 的 UVA 配置，且差异随输入长度和 batch size 增加。UVA 方案在 prefill 中反复经 PCIe 读取专家权重，而 graph-copy 先将目标专家放入 GPU，再在 batch 内复用本地权重。\texttt{Native copy} 在 prefill 中也具有较低延迟，说明权重复用能够分摊显式传输成本。AdaptMoe 相比 Native copy 仍包含固定数据布局和元数据维护开销，后续消融实验将单独测量这些组成部分。
+
+在 decode 阶段，AdaptMoe 的 remote-decode graph 路径在测试配置中取得最低的稳态延迟。阶段转换增加了一次页表切换，该成本由后续 decode 迭代分摊。与使用相同 attention 后端的原生 vLLM 相比，AdaptMoe 的差异来自权重数据路径和 CUDA Graph 调度。
+
+\textbf{Native copy} 在逐 token 生成期间重复传输专家权重，并在计算前等待复制完成，因此增加了互连流量和同步时间。
+
+\textbf{Native UVA} 不需要显式权重复制，但实验中的静态整层放置使被卸载层的全部专家访问都经过主机路径，并且不会随 KV cache 压力改变驻留容量。
+
+AdaptMoe 将低频专家映射到主机页，并使用独立的 decode CUDA Graph。该路径不包含逐步 H2D 权重复制，并减少了主机端 kernel launch 开销。
+
+\textbf{实验 3：不同内存压力下的端到端性能。} 本实验使用与实验 2 相同的模型和请求，分别测试 GPU 内存充足和容量受限的配置。为区分调度策略和 AdaptMoe 数据路径各自的影响，我们同时比较 vLLM-Mixed、vLLM-Separate 和 AdaptMoe-Separate。vLLM-Mixed 与 vLLM-Separate 的差异反映 mixed batching 的调度收益；AdaptMoe-Separate 与 vLLM-Separate 的差异反映阶段专用映射和执行图的收益。我们记录端到端延迟、请求完成状态和内存分配失败，并分别报告 TTFT、TPOT 和请求吞吐量。
+
+\textbf{内存充足。} 在低并发配置下，\texttt{vLLM all-GPU} 能够完成全部工作负载。所有系统使用确定性解码，并逐 token 检查生成结果。AdaptMoe 的端到端延迟低于 \texttt{pinned-UVA} 和 \texttt{copy-on-forward}；前者在 prefill 中持续远程读取权重，后者在执行前传输权重。实验 4 进一步分解 AdaptMoe 自身的映射和切换开销。
+
+\textbf{容量受限。} 随并发度增加，KV cache 和临时工作区占用更多 GPU 内存。\texttt{vLLM} all-GPU 在无法分配临时工作区的配置中返回 OOM，只完成部分短请求。AdaptMoe 通过增加专家卸载量为 KV cache 和临时工作区释放物理页，并完成本文测试的请求集合。\texttt{KTransformers} 也能执行部分高并发配置，但端到端延迟增长更快；性能差异包括 CPU 专家计算、GPU kernel 执行和跨设备调度开销。后续图表分别报告各系统的完成率、延迟和最大无 OOM 并发度。
+
+\subsection{自动切换机制收益评估}
+
+自动切换需要限制状态更新成本、根据 KV cache 需求选择配置档，并在切换后恢复对应配置的稳态性能。本节使用四组微基准分别测量差集提交成本（实验 4）、KV--专家联合扩容过程（实验 5）、配置档选择的影响（实验 6），以及多次切换后的稳态性能（实验 7）。
+
+\textbf{实验 4：状态切换成本。} 在固定模型、请求和内存配额下，我们比较三种切换方式：全量重构重新初始化执行状态；串行增量逐项更新差异；批量增量将跨层差异合并为一个事务。
+
+批量增量在所有测试差异比例下均快于全量重构。差异较小时，串行增量和批量增量的耗时接近；随着变更专家数量增加，串行更新的同步开销近似线性增长，并在全量差异配置下超过全量重构。
+
+全量重构需要重新捕获受影响的 CUDA Graph，而两种增量方式复用已有图。所有测试配置均通过端到端输出哈希检查。
+
+\textbf{实验 5：物理内存生命周期与联合扩容。} 本实验首先在固定配置档内交替执行 prefill 和 decode batch，记录 GPU 物理页的分配/释放次数、共享池页帧地址和 KV 配额，以验证 P/D 快速切换只改变页表视图。随后，压力测试在固定虚拟地址空间中逐步增加 KV cache 需求，并在调度安全点触发配置档扩容。我们记录每次切换前后的常驻专家专属 backing、prefill 共享池和 KV block 页数；扣除固定共享池后，从常驻集合移出的专家专属页数应与新增 KV 物理页数一致。扩容期间还检查受管地址覆盖率、CUDA Graph 捕获次数和 UVM 缺页次数。该实验用于区分高频映射切换和低频物理页转移，并报告配置档切换暂停时间及切换后的稳态延迟。
+
+\textbf{实验 6：低内存压力下的配置档选择。} 当请求并发度和序列长度未耗尽低档位的 KV 容量时，提高 KV 配额不会增加请求准入量，却会减少 GPU 本地专家数量。与较高档位相比，紧凑档位获得更高吞吐和更低端到端延迟，因为更多专家保留在 GPU 本地。另一方面，配置档过低会限制可用 KV 容量，并可能在并发度增加时触发抢占或 OOM。该实验说明控制器需要根据当前需求在 KV 容量和专家本地驻留之间进行调整。
+
+\textbf{实验 7：切换后的稳态性能。} 执行器预先注册多个配置档的 CUDA Graph，并在多轮双向切换后，将系统指标与对应固定配置的基准值比较。切换后的吞吐、prefill 延迟、稳态 decode 延迟和端到端延迟均落在基准测试的波动范围内，且稳态执行继续使用已经捕获的 CUDA Graph。在本文的测试轮数内，我们未观察到由历史切换引起的持续性能下降。
+
+配置档切换并非零开销。当前实现同步执行物理页分配、数据迁移和映射更新，因此单次切换会暂停请求调度。该成本只有在目标配置运行足够长时间时才能被后续执行分摊；实验 4 报告单次切换成本，动态负载实验则测量其对请求尾延迟的影响。
+
+\subsection{核心机制消融与因果分析}
+
+消融实验分别评估四项机制：基于页目录项的双视图切换、阶段专用 CUDA Graph、稳定 Parameter VA 和双页表预构建。实验使用前述 MoE 模型，并改变 batch size。
+
+\textbf{双视图页目录项切换。} 快速路径在预构建的本地和远程页表之间切换。对照路径销毁驱动会话、解绑映射并重新构建页表。快速路径的切换时间低于完整重建；评估图同时报告绝对延迟和加速比。
+
+\textbf{阶段专用 CUDA Graph。} 我们在固定输入形状和专家配置下比较 graph replay 与 eager 执行，以测量 kernel launch 和主机调度开销。该实验只量化固定执行步骤中的图重放收益，不用于推断动态请求或高并发场景的整体性能。
+
+\textbf{稳定虚拟地址。} 对照方案在恢复过程中更换目标虚拟地址，因此需要更新张量指针并重新捕获相关 CUDA Graph。AdaptMoe 保留 Parameter VA，只重建物理映射。实验比较两条恢复路径的地址空间分配、图捕获和总恢复时间。
+
+\textbf{双页表预构建。} 预构建路径在初始化时生成两个页表视图，运行时只更新父级页目录项；动态路径在每次切换时插入叶级映射。预构建降低了首次和后续切换时间，两条路径在映射完成后具有相同的稳态数据路径，因此稳态吞吐接近。
+
+%% AdaptMoe.md currently contains no citations or bibliography database.
+%% Add the following once references.bib is available:
+%% \bibliographystyle{ACM-Reference-Format}
+%% \bibliography{references}
+
+\end{document}

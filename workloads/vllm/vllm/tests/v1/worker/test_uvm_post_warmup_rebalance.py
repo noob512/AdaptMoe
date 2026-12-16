@@ -815,7 +815,11 @@ def test_uvm_step_phase_treats_one_token_new_request_as_prefill() -> None:
 
 def test_original_va_alias_prefill_switches_before_first_decode(
     monkeypatch: Any,
+    tmp_path: Path,
 ) -> None:
+    path = tmp_path / "transition.json"
+    monkeypatch.setenv("VLLM_UVM_ORIGINAL_VA_PHASE_RESULT_FILE", str(path))
+    monkeypatch.setattr(offload_utils, "_CPU_OFFLOAD_UVM_REMOTE_MAP_ACTIVE", False)
     runner = object.__new__(GPUModelRunner)
     runner._uvm_original_va_phase_prefill_seen = False
     runner._uvm_original_va_phase_decode_cutover_done = False
@@ -874,6 +878,12 @@ def test_original_va_alias_prefill_switches_before_first_decode(
     ]
     assert runner._uvm_original_va_phase_decode_cutover_done is True
     assert runner._uvm_original_va_phase_transition_result is not None
+    audit = json.loads(path.read_text())["diagnostics_after"]
+    assert audit["lifecycle_state"] == "remote"
+    assert audit["active_driver_backing_bytes"] == 0
+    assert {"arenas", "phase_transition_history", "remote_graph_certificate"} <= set(
+        audit
+    )
 
 
 def test_original_va_collects_incremental_remote_expert_ranges(
@@ -995,6 +1005,115 @@ def _enable_original_va_token_threshold_state(
         "_CPU_OFFLOAD_UVM_REMOTE_MAP_ACTIVE",
         lifecycle_state == "remote_parked",
     )
+
+
+@pytest.mark.parametrize(
+    ("state", "tokens", "expected_state", "reads"),
+    [
+        ("sealed", 65, "sealed", 1),
+        ("remote_parked", 64, "remote_parked", 1),
+        ("sealed", 64, "remote_parked", 2),
+        ("remote_parked", 65, "sealed", 2),
+    ],
+)
+def test_token_threshold_only_reads_runtime_state(
+    monkeypatch: Any, state: str, tokens: int, expected_state: str, reads: int
+) -> None:
+    runner = _make_original_va_phase_runner_for_boundary_tests()
+    runner._collect_uvm_runtime_remote_expert_ranges = lambda: ()
+    _enable_original_va_token_threshold_state(monkeypatch, lifecycle_state=state)
+    snapshot = offload_utils.get_cpu_offload_uvm_original_va_runtime_state
+    observed = []
+
+    def read_state():
+        result = snapshot()
+        observed.append(result["lifecycle_state"])
+        return result
+
+    def switch(**kwargs: Any):
+        _enable_original_va_token_threshold_state(
+            monkeypatch, lifecycle_state=expected_state
+        )
+        return {"ok": True}
+
+    monkeypatch.setattr(
+        offload_utils, "get_cpu_offload_uvm_original_va_runtime_state", read_state
+    )
+    monkeypatch.setattr(
+        offload_utils, "transition_cpu_offload_uvm_original_va_to_remote", switch
+    )
+    monkeypatch.setattr(
+        offload_utils, "activate_cpu_offload_uvm_original_va_prefill_topology", switch
+    )
+    monkeypatch.setattr(
+        offload_utils,
+        "get_cpu_offload_graph_static_alias_diagnostics",
+        lambda: pytest.fail("full audit in token-threshold scheduling"),
+    )
+    runner._maybe_switch_uvm_original_va_prefill_to_decode_remote(
+        SimpleNamespace(total_num_scheduled_tokens=tokens), "enabled:mixed_step"
+    )
+    assert observed == [state, expected_state][:reads]
+    assert (
+        runner._uvm_original_va_phase_transition_result["diagnostics_after"]
+        == snapshot()
+    )
+
+
+@pytest.mark.parametrize("parked", [False, True])
+@pytest.mark.parametrize("fault", ["failed_result", "session", "backing", "map"])
+def test_token_threshold_rejects_inconsistent_switch(
+    monkeypatch: Any, fault: str, parked: bool
+) -> None:
+    runner = _make_original_va_phase_runner_for_boundary_tests()
+    runner._collect_uvm_runtime_remote_expert_ranges = lambda: ()
+    _enable_original_va_token_threshold_state(
+        monkeypatch, lifecycle_state="remote_parked" if parked else "sealed"
+    )
+    monkeypatch.setattr(offload_utils, "_CPU_OFFLOAD_UVM_PHASE_TRANSITION_HISTORY", [])
+
+    def switch(**kwargs: Any):
+        offload_utils._CPU_OFFLOAD_UVM_STATIC_ALIAS_STATE = (
+            "sealed" if parked else "remote_parked"
+        )
+        if fault != "map":
+            offload_utils._CPU_OFFLOAD_UVM_REMOTE_MAP_ACTIVE = not parked
+        if fault == "session":
+            offload_utils._CPU_OFFLOAD_UVM_STATIC_ALIAS_SESSION_ID += 1
+        if fault == "backing":
+            offload_utils._CPU_OFFLOAD_GRAPH_STATIC_ALIAS_BACKING_BYTES *= 2
+        return {"ok": fault != "failed_result"}
+
+    monkeypatch.setattr(
+        offload_utils, "transition_cpu_offload_uvm_original_va_to_remote", switch
+    )
+    monkeypatch.setattr(
+        offload_utils, "activate_cpu_offload_uvm_original_va_prefill_topology", switch
+    )
+    step = SimpleNamespace(total_num_scheduled_tokens=65 if parked else 64)
+    with pytest.raises(RuntimeError, match="token-threshold .*failed"):
+        runner._maybe_switch_uvm_original_va_prefill_to_decode_remote(
+            step, "enabled:mixed_step"
+        )
+    assert runner._uvm_original_va_phase_transition_result is None
+    with pytest.raises(RuntimeError, match="worker is poisoned"):
+        runner._maybe_switch_uvm_original_va_prefill_to_decode_remote(
+            step, "enabled:mixed_step"
+        )
+
+
+@pytest.mark.parametrize("state", ["sealed", "remote_parked"])
+def test_token_threshold_rejects_bad_session_before_switch(monkeypatch, state):
+    runner = _make_original_va_phase_runner_for_boundary_tests()
+    _enable_original_va_token_threshold_state(monkeypatch, lifecycle_state=state)
+    monkeypatch.setattr(offload_utils, "_CPU_OFFLOAD_UVM_STATIC_ALIAS_SESSION_ID", 0)
+    monkeypatch.setattr(offload_utils, "_CPU_OFFLOAD_UVM_PHASE_TRANSITION_HISTORY", [])
+    step = SimpleNamespace(total_num_scheduled_tokens=64 if state == "sealed" else 65)
+    with pytest.raises(RuntimeError, match="pre-switch topology contract failed"):
+        runner._maybe_switch_uvm_original_va_prefill_to_decode_remote(
+            step, "enabled:mixed_step"
+        )
+    assert runner._uvm_original_va_phase_poison_reason is not None
 
 
 def test_original_va_token_threshold_mixed_64_tokens_parks(
@@ -4352,3 +4471,105 @@ def test_worker_kv_grow_requires_complete_gpu_preferred_advice(
 
     assert result == {"ok": False, "made_progress": True}
     assert prefetched is False
+
+
+@pytest.mark.parametrize(
+    ("new", "counts", "expected"),
+    [
+        ([], {}, "idle"),
+        ([], {"a": 1, "b": 1}, "decode"),
+        ([], {"a": 2, "b": 0}, "prefill"),
+        ([], {"a": 2, "b": 1}, "mixed"),
+        (["a"], {"a": 1, "b": 1}, "mixed"),
+        (["a"], {"a": 1, "b": 2}, "prefill"),
+    ],
+)
+def test_uvm_batch_phase(new, counts, expected):
+    runner = _make_original_va_phase_runner_for_boundary_tests()
+    step = SimpleNamespace(
+        total_num_scheduled_tokens=sum(counts.values()),
+        scheduled_new_reqs=[SimpleNamespace(req_id=name) for name in new],
+        num_scheduled_tokens=counts,
+    )
+    assert runner._uvm_enabled_step_phase(step) == f"enabled:{expected}_step"
+
+
+@pytest.mark.parametrize(
+    ("audit_flag", "tokens"),
+    [
+        (None, 2),
+        ("VLLM_PREFILL_PREGRAPH_TIMING_AUDIT", 2),
+        ("VLLM_UVM_PREFILL_CONTROL_TIMING_AUDIT", 2),
+        ("VLLM_PREFILL_SAMPLE_TIMING_AUDIT", 2),
+        ("VLLM_PREFILL_SAMPLE_TIMING_AUDIT", 1),
+    ],
+)
+def test_uvm_execute_and_sample_share_phase_and_only_time_audits(
+    monkeypatch, audit_flag, tokens
+):
+    mod = gpu_model_runner_module
+    runner = _make_original_va_phase_runner_for_boundary_tests()
+    step = SimpleNamespace(
+        total_num_scheduled_tokens=tokens,
+        scheduled_new_reqs=[],
+        num_scheduled_tokens={"req": tokens},
+        scheduled_spec_decode_tokens={},
+    )
+    ticks = []
+
+    def tick():
+        ticks.append(1)
+        return len(ticks)
+
+    monkeypatch.setattr(mod, "time", SimpleNamespace(perf_counter_ns=tick))
+    monkeypatch.setattr(mod, "has_ec_transfer", lambda: False)
+    monkeypatch.setattr(mod, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
+    monkeypatch.setattr(mod, "set_forward_context", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(
+        offload_utils, "cpu_offload_uvm_original_va_phase_mode", lambda: "off"
+    )
+    runner._env_flag_enabled = lambda key, default=False: key == audit_flag
+    runner.execute_model_state = None
+    runner.use_async_scheduling = runner.cascade_attn_enabled = False
+    runner.calculate_kv_scales = runner.broadcast_pp_output = False
+    runner.use_aux_hidden_state_outputs = runner.is_pooling_model = False
+    runner.supports_mm_inputs = False
+    runner.max_model_len = 32
+    runner.speculative_config = runner._moe_token_trace_metadata = None
+    runner.parallel_config = SimpleNamespace(data_parallel_rank=0)
+    runner.cache_config = SimpleNamespace(kv_sharing_fast_prefill=False)
+    runner.input_batch = SimpleNamespace(
+        num_reqs=1, req_ids=["req"], lora_id_to_lora_request={}
+    )
+    runner.vllm_config = None
+    runner.synchronize_input_prep = nullcontext
+    runner.maybe_get_kv_connector_output = lambda step: nullcontext()
+    runner._update_states = lambda step: None
+    runner._prepare_inputs = lambda *a: (slice(None), None, None, None)
+    runner._build_attention_metadata = lambda **kw: ({}, None)
+    runner._get_num_input_tokens = lambda n: n
+    runner._preprocess = lambda *a: (None, None, None, None, {}, None)
+    runner.cudagraph_dispatcher = SimpleNamespace(
+        dispatch=lambda *a, **kw: (mod.CUDAGraphMode.NONE, None)
+    )
+    runner._model_forward = lambda **kw: torch.zeros(1, 2)
+    runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
+    runner._sample = lambda *a: None
+    runner._bookkeeping_sync = lambda *a: (
+        None,
+        None,
+        [[1]],
+        {},
+        ["req"],
+        {"req": 0},
+        [],
+    )
+    runner.eplb_step = lambda: None
+
+    assert runner.execute_model(step) is None
+    expected_phase = "enabled:prefill_step" if tokens > 1 else "enabled:decode_step"
+    assert runner.execute_model_state.step_phase == expected_phase
+    runner._uvm_enabled_step_phase = lambda step: pytest.fail("reclassified on sample")
+    assert runner.sample_tokens(None).sampled_token_ids == [[1]]
+    assert runner.execute_model_state is None
+    assert bool(ticks) == (audit_flag is not None and tokens > 1)

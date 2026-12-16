@@ -826,3 +826,191 @@ def test_stale_external_resize_keeps_zero_progress_plan_quarantined() -> None:
         policy._logical_kv_blocks[(0, block_id)].state == RegionState.UNKNOWN
         for block_id in (4, 5, 6)
     )
+
+
+def test_collect_physical_ranges_coalesces_once_and_clips_per_span(monkeypatch):
+    spans = [
+        policy_module.PhysicalKVSpan("a", 0x1000, 0x500, 0x100, 4),
+        policy_module.PhysicalKVSpan("b", 0x2000, 0x800, 0x100, 7),
+        policy_module.PhysicalKVSpan("duplicate", 0x1000, 0x500, 0x100, 4),
+    ]
+    monkeypatch.setattr(
+        policy_module, "_KV_PHYSICAL_RANGE_RECORDS", {s.span_id: s for s in spans}
+    )
+    ids = [6, 3, 4, -1, 0, 5, 0, 9, 6]
+    assert policy_module.coalesce_kv_block_ids(ids) == [(3, 6), (9, 9)]
+    assert list(spans[0].ranges_for_blocks(ids)) == [(0x1000, 0x100), (0x1300, 0x200)]
+
+    class Once(list):
+        calls = 0
+
+        def __iter__(self):
+            self.calls += 1
+            assert self.calls == 1
+            return super().__iter__()
+
+    assert policy_module.collect_uvm_kv_cache_physical_ranges_for_blocks(Once(ids)) == [
+        (0x1000, 0x100),
+        (0x1300, 0x200),
+        (0x2000, 0x100),
+        (0x2300, 0x400),
+    ]
+
+
+def test_known_logical_block_is_reused(monkeypatch):
+    policy = _make_policy(applied_target=6, target=6)
+    pool = _make_pool(policy)
+    block = pool.blocks[1]
+    logical = policy._logical_kv_blocks[(0, 1)]
+    monkeypatch.setattr(
+        policy_module, "LogicalKVBlock", lambda *a, **k: pytest.fail("extra allocation")
+    )
+    policy._mark_dynamic_pool_block_cpu(block=block)
+    assert logical.state == RegionState.CPU
+    policy._mark_dynamic_pool_block_unknown(block=block)
+    assert logical.state == RegionState.UNKNOWN
+    policy._mark_dynamic_pool_block_gpu(block=block)
+    assert logical.state == RegionState.GPU
+
+
+def test_clean_target_skips_plan_but_retries_dirty_state(monkeypatch):
+    policy = _make_policy(applied_target=6, target=6)
+    pool = _make_pool(policy)
+    policy.dynamic_pool_control_file = ""
+    calls = []
+    monkeypatch.setattr(
+        policy, "_ensure_dynamic_pool_applied", lambda **kw: calls.append(kw["reason"])
+    )
+    policy.refresh_dynamic_pool_target(pool, "clean")
+    for attr in (
+        "_dynamic_pool_reconciliation_needed",
+        "_dynamic_pool_external_reconciliation_required",
+        "_dynamic_pool_reconciliation_block_ids",
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(policy, attr, {2} if attr.endswith("ids") else True)
+            policy.refresh_dynamic_pool_target(pool, "retry")
+    assert calls == ["retry"] * 3
+
+
+def test_preferred_allocation_stops_when_fresh_quota_is_met(monkeypatch):
+    policy = _make_policy(applied_target=6, target=6)
+    pool = _make_pool(policy)
+    policy.dynamic_pool_enable = False
+    policy.prefer_gpu_resident_free_blocks = True
+    policy._logical_kv_blocks[(0, 1)].state = RegionState.CPU
+    policy._logical_kv_blocks[(0, 2)].state = RegionState.UNKNOWN
+    pool.blocks[3].lifecycle_state = "used_free"
+    original = policy._kv_block_residency_class
+    visited = []
+
+    def classify(block_id):
+        visited.append(block_id)
+        return original(block_id)
+
+    monkeypatch.setattr(policy, "_kv_block_residency_class", classify)
+    assert [b.block_id for b in pool.get_new_blocks(2)] == [4, 5]
+    assert visited == [1, 2, 3, 4, 5]
+    assert [b.block_id for b in pool.get_new_blocks(4)] == [6, 3, 2, 1]
+    assert pool.snapshot_uvm_dynamic_queues()["invariant_ok"]
+
+
+def test_warm_quota_still_checks_later_fresh_blocks(monkeypatch):
+    policy = _make_policy(applied_target=6, target=6)
+    pool = _make_pool(policy)
+    policy.dynamic_pool_enable = False
+    policy.prefer_gpu_resident_free_blocks = True
+    for block in pool.blocks[1:5]:
+        block.lifecycle_state = "used_free"
+    policy._logical_kv_blocks[(0, 5)].state = RegionState.CPU
+    original = policy._kv_block_residency_class
+    visited = []
+
+    def classify(block_id):
+        visited.append(block_id)
+        return original(block_id)
+
+    monkeypatch.setattr(policy, "_kv_block_residency_class", classify)
+    assert [b.block_id for b in pool.get_new_blocks(2)] == [6, 1]
+    assert visited == [1, 2, 5, 6]
+
+
+def test_active_protection_limit_preserves_all_region_ids(monkeypatch):
+    policy = _make_policy(applied_target=6, target=6)
+    pool = _make_pool(policy)
+    policy.enabled = policy.active_protect_enable = True
+    policy.active_protect_max_blocks = 2
+    policy.active_protect_mode = "trace_only"
+    policy.active_protect_device = 0
+    policy.bytes_per_group_block = 128
+    calls = []
+
+    class Runtime:
+        active = True
+
+        @staticmethod
+        def protect_kv_region(**kwargs):
+            calls.append(kwargs)
+
+    monkeypatch.setattr(policy_module, "get_uvm_policy_runtime", Runtime)
+    policy.protect_active_blocks(
+        request_id="r",
+        blocks_by_group=(pool.blocks[:3], pool.blocks[3:]),
+        reason="test",
+    )
+    assert [call["region_id"] for call in calls] == ["kv:0:1", "kv:0:2"]
+    for call in calls:
+        assert call["scope_key"] == "kv_active:r"
+        assert call["active_region_ids"] == {
+            "kv:0:1",
+            "kv:0:2",
+            "kv:1:3",
+            "kv:1:4",
+            "kv:1:5",
+            "kv:1:6",
+        }
+
+
+@pytest.mark.parametrize(
+    ("enabled", "budget", "count"), [(True, 0, 2), (False, 1, 2), (True, 1, 0)]
+)
+def test_skip_pressure_when_budget_cannot_apply(enabled, budget, count):
+    policy = _make_policy(applied_target=6, target=6)
+    policy.enabled = enabled
+    policy.budget_blocks = budget
+    assert policy.should_allow_allocation(
+        request_id="r", num_blocks_to_allocate=count, block_pool=None
+    )
+
+
+def test_dynamic_counts_poll_once_and_observe_control_file(monkeypatch, tmp_path):
+    policy = _make_policy(applied_target=6, target=6, physical_migration=False)
+    pool = _make_pool(policy)
+    control = tmp_path / "target"
+    policy.dynamic_pool_control_file = str(control)
+    policy._dynamic_pool_control_mtime_ns = None
+    policy._dynamic_pool_generation = 0
+    policy.bytes_per_block = 128
+    policy.budget_bytes = 256
+    policy.budget_blocks = 2
+    calls = []
+    original = policy._refresh_dynamic_pool_target
+
+    def refresh(**kwargs):
+        calls.append(kwargs["reason"])
+        original(**kwargs)
+
+    monkeypatch.setattr(policy, "_refresh_dynamic_pool_target", refresh)
+    pool.get_new_blocks(1)
+    calls.clear()
+    control.write_text("4")
+    assert pool.get_usage() == 0.25
+    assert len(calls) == 1
+    assert _queue_ids(pool.offline_block_queue) == [5, 6]
+    pressure = policy._pressure_snapshot(pool, 2)
+    assert len(calls) == 2
+    assert pressure["total_blocks"] == 4
+    assert pressure["free_blocks"] == 3
+    assert pressure["pressure_bytes"] == 128
+    assert policy.get_num_allocatable_free_blocks(pool) == 3
+    assert len(calls) == 3

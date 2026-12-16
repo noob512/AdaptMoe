@@ -2,6 +2,8 @@
 
 from typing import Any
 
+import pytest
+
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -119,6 +121,31 @@ def test_backup_queue_is_used_only_after_ordinary_gpu_queue() -> None:
     assert refilled["gpu_backup_blocks"] == 2
 
 
+@pytest.mark.parametrize(
+    "fault", ["cycle", "count", "link", "membership", "duplicate", "id"]
+)
+def test_queue_snapshot_rejects_corrupt_pool(fault: str) -> None:
+    pool = BlockPool(num_gpu_blocks=9, enable_caching=False, hash_block_size=16)
+    queue = pool.free_block_queue
+    assert pool.snapshot_uvm_dynamic_queues()["invariant_ok"]
+    if fault == "cycle":
+        pool.blocks[8].next_free_block = pool.blocks[1]
+    elif fault == "count":
+        queue.num_free_blocks += 1
+    elif fault == "link":
+        pool.blocks[2].prev_free_block = None
+    elif fault == "membership":
+        pool.blocks[1].free_queue_kind = "backup"
+    elif fault == "duplicate":
+        pool.blocks[2].ref_cnt = 1
+    elif fault == "id":
+        pool.blocks[3].block_id = 9
+    snapshot = pool.snapshot_uvm_dynamic_queues()
+    assert snapshot["invariant_ok"] is False
+    if fault == "duplicate":
+        assert snapshot["duplicate_memberships"] == 1
+
+
 def test_queue_snapshot_reports_contiguous_free_tail_not_minimum_free_id() -> None:
     policy = _FakeDynamicPolicy(applied_target=8)
     pool = BlockPool(
@@ -220,6 +247,33 @@ def test_prefix_cache_does_not_return_offline_block() -> None:
     ]
 
 
+def test_prefix_cache_skips_offline_and_reserved_duplicates() -> None:
+    policy = _FakeDynamicPolicy(applied_target=16)
+    pool = BlockPool(
+        num_gpu_blocks=17,
+        enable_caching=True,
+        hash_block_size=16,
+        uvm_kv_runtime_policy=policy,  # type: ignore[arg-type]
+    )
+    policy.backup_reserve_blocks = 1
+    pool.apply_uvm_dynamic_pool_target(8, old_target_blocks=16)
+    policy.applied_target = 8
+    block_hash = BlockHash(b"duplicates")
+    key = make_block_hash_with_group_id(block_hash, 0)
+    offline, backup, gpu = pool.blocks[9], pool.blocks[8], pool.blocks[1]
+    assert offline.free_queue_kind == "offline"
+    assert backup.free_queue_kind == "backup"
+    for block in (offline, backup):
+        pool.cached_block_hash_to_block.insert(key, block)
+    assert pool.get_cached_block(block_hash, [0]) is None
+    pool.cached_block_hash_to_block.insert(key, gpu)
+    assert pool.get_cached_block(block_hash, [0]) == [gpu]
+    assert pool.get_cached_block(block_hash, [0, 1]) is None
+    pool.touch(([gpu],))
+    assert pool.get_cached_block(block_hash, [0]) == [gpu]
+    assert pool.snapshot_uvm_dynamic_queues()["invariant_ok"]
+
+
 def test_active_block_freed_after_shrink_enters_offline_queue() -> None:
     policy = _FakeDynamicPolicy(applied_target=16)
     pool = BlockPool(
@@ -241,3 +295,71 @@ def test_active_block_freed_after_shrink_enters_offline_queue() -> None:
     pool.free_blocks([active_tail])
     assert active_tail.free_queue_kind == "offline"
     assert _ids(pool.offline_block_queue)[-1] == 9
+
+
+def test_free_shared_block_once_in_final_release_order() -> None:
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=False, hash_block_size=16)
+    shared, other = pool.get_new_blocks(2)
+    pool.touch(([shared],))
+    pool.free_blocks(iter([shared, other, shared]))
+    assert shared.ref_cnt == 0
+    assert _ids(pool.free_block_queue) == [3, 4, 2, 1]
+    assert pool.snapshot_uvm_dynamic_queues()["invariant_ok"]
+
+
+def test_backup_refill_only_walks_missing_suffix(monkeypatch) -> None:
+    policy = _FakeDynamicPolicy(64)
+    pool = BlockPool(65, False, 16, uvm_kv_runtime_policy=policy)
+    queue = pool.free_block_queue
+    visited = []
+    original = queue.iter_free_blocks
+
+    def track(*, reverse=False):
+        for block in original(reverse=reverse):
+            visited.append(block.block_id)
+            yield block
+
+    policy.backup_reserve_blocks = 3
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "iter_free_blocks", track)
+        assert pool._refill_uvm_backup_queue() == 3
+    assert visited == [64, 63, 62]
+    assert _ids(pool.backup_block_queue) == [62, 63, 64]
+    policy.backup_reserve_blocks = 65
+    assert pool._refill_uvm_backup_queue() == 61
+    assert _ids(pool.backup_block_queue) == [62, 63, 64, *range(1, 62)]
+    assert pool.snapshot_uvm_dynamic_queues()["invariant_ok"]
+
+
+def test_evict_stops_at_first_cached_block(monkeypatch) -> None:
+    pool = BlockPool(9, True, 16)
+    for index in (2, 5):
+        key = make_block_hash_with_group_id(BlockHash(bytes([index])), 0)
+        pool.blocks[index].block_hash = key
+        pool.cached_block_hash_to_block.insert(key, pool.blocks[index])
+    queue = pool.free_block_queue
+
+    def prefix():
+        yield pool.blocks[1]
+        yield pool.blocks[2]
+        pytest.fail("walked past the eviction budget")
+
+    monkeypatch.setattr(queue, "iter_free_blocks", prefix)
+    assert pool.evict_cached_free_blocks(1) == 1
+    assert pool.blocks[2].block_hash is None
+    assert pool.blocks[5].block_hash is not None
+
+
+def test_reject_negative_allocation_without_mutating_queue() -> None:
+    pool = BlockPool(5, False, 16)
+    with pytest.raises(ValueError):
+        pool.get_new_blocks(-1)
+    assert pool.snapshot_uvm_dynamic_queues()["invariant_ok"]
+
+
+def test_audit_ignores_only_null_block_reference_count() -> None:
+    pool = BlockPool(5, False, 16)
+    pool.free_blocks([pool.null_block])
+    assert pool.snapshot_uvm_dynamic_queues()["invariant_ok"]
+    pool.blocks[1].ref_cnt = -1
+    assert not pool.snapshot_uvm_dynamic_queues()["invariant_ok"]

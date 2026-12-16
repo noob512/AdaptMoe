@@ -369,25 +369,23 @@ class FreeKVCacheBlockQueue:
         first_existing.prev_free_block = previous
         self.num_free_blocks += len(blocks)
 
-    def get_all_free_blocks(self) -> list[KVCacheBlock]:
-        """Get all free blocks in the free list. Mainly used for testing.
+    def iter_free_blocks(self, *, reverse: bool = False) -> Iterator[KVCacheBlock]:
+        """Walk the free list without copying it. Do not change links mid-walk."""
+        head = self.fake_free_list_head
+        tail = self.fake_free_list_tail
+        end = head if reverse else tail
+        block = tail.prev_free_block if reverse else head.next_free_block
+        for _ in range(self.num_free_blocks):
+            if block is None or block is end:
+                raise RuntimeError("Free block list ended before its recorded length")
+            yield block
+            block = block.prev_free_block if reverse else block.next_free_block
+        if block is not end:
+            raise RuntimeError("Free block list does not end at its sentinel")
 
-        Returns:
-            A list of free blocks.
-        """
-        ret = []
-        if self.fake_free_list_head.next_free_block is None:
-            raise RuntimeError(
-                "next_free_block of fake_free_list_head should always exist"
-            )
-        # Start from the first block
-        curr_block: KVCacheBlock = self.fake_free_list_head.next_free_block
-        # As long as next_free_block is available, we haven't reached to
-        # the fake tail yet.
-        while curr_block.next_free_block is not None:
-            ret.append(curr_block)
-            curr_block = curr_block.next_free_block
-        return ret
+    def get_all_free_blocks(self) -> list[KVCacheBlock]:
+        """Return a snapshot for callers that need to mutate the queue."""
+        return list(self.iter_free_blocks())
 
 
 def need_extra_keys(request: Request) -> bool:

@@ -388,6 +388,7 @@ class ExecuteModelState(NamedTuple):
     sample_hidden_states: torch.Tensor
     aux_hidden_states: list[torch.Tensor] | None
     ec_connector_output: ECConnectorOutput | None
+    step_phase: str
 
 
 class GPUModelRunner(
@@ -2773,24 +2774,21 @@ class GPUModelRunner(
         if scheduler_output.total_num_scheduled_tokens <= 0:
             return "enabled:idle_step"
 
-        new_request_ids = {
-            request.req_id for request in scheduler_output.scheduled_new_reqs
-        }
-        token_counts = scheduler_output.num_scheduled_tokens
-        has_prefill_like_work = bool(new_request_ids) or any(
-            count > self.uniform_decode_query_len for count in token_counts.values()
-        )
-        has_decode_like_work = any(
-            req_id not in new_request_ids
-            and 0 < count <= self.uniform_decode_query_len
-            for req_id, count in token_counts.items()
-        )
-
-        if has_prefill_like_work and has_decode_like_work:
-            return "enabled:mixed_step"
-        if has_prefill_like_work:
-            return "enabled:prefill_step"
-        return "enabled:decode_step"
+        counts = scheduler_output.num_scheduled_tokens
+        decode_len = self.uniform_decode_query_len
+        if not scheduler_output.scheduled_new_reqs:
+            # Common decode path. No IDs or membership tests are needed.
+            if max(counts.values(), default=0) <= decode_len:
+                return "enabled:decode_step"
+            mixed = any(0 < count <= decode_len for count in counts.values())
+        else:
+            # A new request is prefill even if it only schedules one token.
+            new_ids = {req.req_id for req in scheduler_output.scheduled_new_reqs}
+            mixed = any(
+                0 < count <= decode_len and req_id not in new_ids
+                for req_id, count in counts.items()
+            )
+        return "enabled:mixed_step" if mixed else "enabled:prefill_step"
 
     def _uvm_prefill_p3_decode_remote_enabled(self) -> bool:
         return self._env_flag_enabled(
@@ -3213,6 +3211,7 @@ class GPUModelRunner(
             cpu_offload_uvm_original_va_resume_token_threshold,
             cpu_offload_uvm_original_va_token_threshold,
             get_cpu_offload_graph_static_alias_diagnostics,
+            get_cpu_offload_uvm_original_va_runtime_state,
             transition_cpu_offload_uvm_original_va_to_remote,
         )
 
@@ -3226,7 +3225,7 @@ class GPUModelRunner(
                 + self._uvm_original_va_phase_poison_reason
             )
 
-        diagnostics = get_cpu_offload_graph_static_alias_diagnostics()
+        diagnostics = get_cpu_offload_uvm_original_va_runtime_state()
         if mode == "remote_only":
             if not (
                 diagnostics.get("lifecycle_state") == "remote"
@@ -3261,38 +3260,39 @@ class GPUModelRunner(
                     "Original-VA token-threshold mode requires a positive "
                     "total_num_scheduled_tokens"
                 )
-            lifecycle_state = diagnostics.get("lifecycle_state")
-            park_token_threshold = (
-                cpu_offload_uvm_original_va_token_threshold()
-            )
+            lifecycle_state = diagnostics["lifecycle_state"]
+            parked = lifecycle_state == "remote_parked"
+            if (
+                lifecycle_state not in ("sealed", "remote_parked")
+                or diagnostics["remote_map_active"] is not parked
+                or diagnostics["session_id"] <= 0
+                or diagnostics["active_driver_backing_bytes"] <= 0
+            ):
+                reason = (
+                    "token-threshold pre-switch topology contract failed: "
+                    f"{diagnostics}"
+                )
+                self._poison_uvm_original_va_phase(reason)
+                raise RuntimeError(reason)
+
+            park_token_threshold = cpu_offload_uvm_original_va_token_threshold()
             resume_token_threshold = (
                 cpu_offload_uvm_original_va_resume_token_threshold()
             )
-            if lifecycle_state == "sealed":
-                target_remote = (
-                    total_num_scheduled_tokens <= park_token_threshold
-                )
+            if parked:
+                target_remote = total_num_scheduled_tokens < resume_token_threshold
                 selection_reason = (
-                    "park_threshold"
-                    if target_remote
-                    else "copy_hold"
-                )
-            elif lifecycle_state == "remote_parked":
-                target_remote = (
-                    total_num_scheduled_tokens < resume_token_threshold
-                )
-                selection_reason = (
-                    "remote_hold"
-                    if target_remote
-                    else "resume_threshold"
+                    "remote_hold" if target_remote else "resume_threshold"
                 )
             else:
-                target_remote = False
-                selection_reason = "invalid_state"
+                target_remote = total_num_scheduled_tokens <= park_token_threshold
+                selection_reason = "park_threshold" if target_remote else "copy_hold"
+
             transition_result: dict[str, Any] | None = None
+            after = diagnostics
             try:
-                if target_remote:
-                    if lifecycle_state == "sealed":
+                if target_remote != parked:
+                    if target_remote:
                         transition_kwargs: dict[str, Any] = {
                             "reason": "token_threshold_remote",
                             "preserve_remote_graphs": False,
@@ -3309,24 +3309,27 @@ class GPUModelRunner(
                                 **transition_kwargs,
                             )
                         )
-                    elif lifecycle_state != "remote_parked":
-                        raise RuntimeError(
-                            "remote selection requires sealed or "
-                            f"remote_parked state, got {lifecycle_state!r}"
-                        )
-                else:
-                    if lifecycle_state == "remote_parked":
+                    else:
                         transition_result = (
                             activate_cpu_offload_uvm_original_va_prefill_topology()
                         )
-                        if transition_result.get("ok") is not True:
-                            raise RuntimeError(
-                                "PARK/RESUME did not restore the sealed topology"
-                            )
-                    elif lifecycle_state != "sealed":
+                    if transition_result.get("ok") is not True:
+                        raise RuntimeError(f"PARK/RESUME failed: {transition_result!r}")
+
+                    # Only capacity transactions may replace a session or resize
+                    # its backing. PARK/RESUME must preserve both.
+                    after = get_cpu_offload_uvm_original_va_runtime_state()
+                    expected_state = "remote_parked" if target_remote else "sealed"
+                    if (
+                        after["lifecycle_state"] != expected_state
+                        or after["remote_map_active"] is not target_remote
+                        or after["session_id"] != diagnostics["session_id"]
+                        or after["active_driver_backing_bytes"]
+                        != diagnostics["active_driver_backing_bytes"]
+                    ):
                         raise RuntimeError(
-                            "copy selection requires remote_parked or "
-                            f"sealed state, got {lifecycle_state!r}"
+                            "post-switch topology contract failed: "
+                            f"before={diagnostics}, after={after}"
                         )
             except Exception as exc:
                 reason = (
@@ -3339,32 +3342,6 @@ class GPUModelRunner(
                 self._poison_uvm_original_va_phase(reason)
                 raise RuntimeError(reason) from exc
 
-            after = get_cpu_offload_graph_static_alias_diagnostics()
-            if target_remote:
-                valid = (
-                    after.get("lifecycle_state") == "remote_parked"
-                    and after.get("remote_map_active") is True
-                    and int(after.get("session_id", 0)) > 0
-                    and int(after.get("active_driver_backing_bytes", 0)) > 0
-                )
-            else:
-                valid = (
-                    after.get("lifecycle_state") == "sealed"
-                    and after.get("sealed") is True
-                    and after.get("remote_map_active") is False
-                    and int(after.get("session_id", 0)) > 0
-                    and int(after.get("active_driver_backing_bytes", 0)) > 0
-                )
-            if not valid:
-                reason = (
-                    "token-threshold post-switch topology contract failed: "
-                    f"tokens={total_num_scheduled_tokens}, "
-                    f"park_threshold={park_token_threshold}, "
-                    f"resume_threshold={resume_token_threshold}, target="
-                    f"{'remote' if target_remote else 'copy'}"
-                )
-                self._poison_uvm_original_va_phase(reason)
-                raise RuntimeError(reason)
             self._uvm_original_va_phase_transition_result = {
                 "schema": "vllm_uvm_original_va_token_threshold_v2",
                 "ok": True,
@@ -3413,7 +3390,7 @@ class GPUModelRunner(
                         "Original-VA parked aliases failed to resume"
                     )
                 self._uvm_original_va_phase_decode_cutover_done = False
-                diagnostics = get_cpu_offload_graph_static_alias_diagnostics()
+                diagnostics = get_cpu_offload_uvm_original_va_runtime_state()
             if not (
                 diagnostics.get("lifecycle_state") == "sealed"
                 and diagnostics.get("sealed") is True
@@ -3451,7 +3428,7 @@ class GPUModelRunner(
                 "decode arrived before an alias-prefill step"
             )
             raise RuntimeError("Original-VA remote decode arrived before prefill")
-        decode_counts = tuple(scheduler_output.num_scheduled_tokens.values())
+        decode_counts = scheduler_output.num_scheduled_tokens.values()
         if not decode_counts or any(
             count != self.uniform_decode_query_len for count in decode_counts
         ):
@@ -3476,7 +3453,7 @@ class GPUModelRunner(
                     "Failed to retire alias-prefill CUDA Graphs before "
                     "original-VA remote cutover"
                 ) from exc
-            diagnostics = get_cpu_offload_graph_static_alias_diagnostics()
+            diagnostics = get_cpu_offload_uvm_original_va_runtime_state()
 
         preserve_remote_graphs = bool(diagnostics.get("remote_graph_captured"))
         transition_kwargs: dict[str, Any] = {
@@ -3489,6 +3466,7 @@ class GPUModelRunner(
         transition = transition_cpu_offload_uvm_original_va_to_remote(
             **transition_kwargs,
         )
+        # The phase result file is an audit artifact with the full schema.
         after = get_cpu_offload_graph_static_alias_diagnostics()
         expected_remote_state = "remote_parked" if park_resume else "remote"
         if not (
@@ -3755,7 +3733,8 @@ class GPUModelRunner(
         prefill_pregraph_timing_audit = self._env_flag_enabled(
             "VLLM_PREFILL_PREGRAPH_TIMING_AUDIT", default=False
         )
-        pregraph_execute_started_ns = time.perf_counter_ns()
+        if prefill_pregraph_timing_audit:
+            pregraph_execute_started_ns = time.perf_counter_ns()
 
         # self._draft_token_ids is None when `input_fits_in_drafter=False`
         # and there is no draft tokens scheduled. so it need to update the
@@ -3776,7 +3755,8 @@ class GPUModelRunner(
             with self.synchronize_input_prep():
                 # Update persistent batch states.
                 self._update_states(scheduler_output)
-                after_update_states_ns = time.perf_counter_ns()
+                if prefill_pregraph_timing_audit:
+                    after_update_states_ns = time.perf_counter_ns()
 
                 if has_ec_transfer() and get_ec_transfer().is_producer:
                     with self.maybe_get_ec_connector_output(
@@ -3818,7 +3798,8 @@ class GPUModelRunner(
                 num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
                 max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
 
-                before_prepare_inputs_ns = time.perf_counter_ns()
+                if prefill_pregraph_timing_audit:
+                    before_prepare_inputs_ns = time.perf_counter_ns()
                 (
                     logits_indices,
                     spec_decode_metadata,
@@ -3827,7 +3808,8 @@ class GPUModelRunner(
                 ) = self._prepare_inputs(
                     scheduler_output, num_scheduled_tokens_np, max_num_scheduled_tokens
                 )
-                after_prepare_inputs_ns = time.perf_counter_ns()
+                if prefill_pregraph_timing_audit:
+                    after_prepare_inputs_ns = time.perf_counter_ns()
 
                 cascade_attn_prefix_lens = None
                 # Disable cascade attention when using microbatching (DBO)
@@ -3844,7 +3826,8 @@ class GPUModelRunner(
 
                 total_num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
                 use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
-                before_attention_metadata_ns = time.perf_counter_ns()
+                if prefill_pregraph_timing_audit:
+                    before_attention_metadata_ns = time.perf_counter_ns()
                 attn_metadata, spec_decode_common_attn_metadata = (
                     self._build_attention_metadata(
                         total_num_scheduled_tokens=total_num_scheduled_tokens,
@@ -3857,7 +3840,8 @@ class GPUModelRunner(
                         cascade_attn_prefix_lens=cascade_attn_prefix_lens,
                     )
                 )
-                after_attention_metadata_ns = time.perf_counter_ns()
+                if prefill_pregraph_timing_audit:
+                    after_attention_metadata_ns = time.perf_counter_ns()
 
                 dp_rank = self.parallel_config.data_parallel_rank
                 if ubatch_slices:
@@ -3871,7 +3855,8 @@ class GPUModelRunner(
                         scheduler_output.total_num_scheduled_tokens
                     )
 
-                before_preprocess_ns = time.perf_counter_ns()
+                if prefill_pregraph_timing_audit:
+                    before_preprocess_ns = time.perf_counter_ns()
                 (
                     input_ids,
                     inputs_embeds,
@@ -3882,7 +3867,8 @@ class GPUModelRunner(
                 ) = self._preprocess(
                     scheduler_output, num_input_tokens, intermediate_tensors
                 )
-                after_preprocess_ns = time.perf_counter_ns()
+                if prefill_pregraph_timing_audit:
+                    after_preprocess_ns = time.perf_counter_ns()
 
             enabled_step_phase = self._uvm_enabled_step_phase(scheduler_output)
             uniform_decode = (
@@ -3926,7 +3912,8 @@ class GPUModelRunner(
             # Mark KV scales as calculated after the first forward pass
             self.calculate_kv_scales = False
 
-        after_dispatch_ns = time.perf_counter_ns()
+        if prefill_pregraph_timing_audit:
+            after_dispatch_ns = time.perf_counter_ns()
 
         if self._env_flag_enabled(
             "VLLM_CUDAGRAPH_DISPATCH_AUDIT", default=False
@@ -3960,12 +3947,17 @@ class GPUModelRunner(
 
         # Run the model.
         # Use persistent buffers for CUDA graphs.
-        prefill_control_timing_audit = self._env_flag_enabled(
+        is_prefill = enabled_step_phase == "enabled:prefill_step"
+        prefill_control_timing_audit = is_prefill and self._env_flag_enabled(
             "VLLM_UVM_PREFILL_CONTROL_TIMING_AUDIT", default=False
-        ) and enabled_step_phase == "enabled:prefill_step"
-        prefill_gpu_event_timing_audit = self._env_flag_enabled(
+        )
+        prefill_gpu_event_timing_audit = is_prefill and self._env_flag_enabled(
             "VLLM_PREFILL_GPU_EVENT_TIMING_AUDIT", default=False
-        ) and enabled_step_phase == "enabled:prefill_step"
+        )
+        # Both reports use the control and model submission boundaries.
+        time_submission = prefill_control_timing_audit or (
+            is_prefill and prefill_pregraph_timing_audit
+        )
         if prefill_gpu_event_timing_audit:
             gpu_timing_events = getattr(self, "_prefill_gpu_timing_events", None)
             if gpu_timing_events is None:
@@ -3976,23 +3968,27 @@ class GPUModelRunner(
                     torch.cuda.Event(enable_timing=True),
                 )
                 self._prefill_gpu_timing_events = gpu_timing_events
-        control_started_ns = time.perf_counter_ns()
+        if time_submission:
+            control_started_ns = time.perf_counter_ns()
         self._maybe_switch_uvm_original_va_prefill_to_decode_remote(
             scheduler_output,
             enabled_step_phase,
         )
-        after_original_va_switch_ns = time.perf_counter_ns()
+        if prefill_control_timing_audit:
+            after_original_va_switch_ns = time.perf_counter_ns()
         self._maybe_switch_uvm_prefill_p3_to_decode_remote_read(
             scheduler_output,
             enabled_step_phase,
         )
-        after_p3_switch_ns = time.perf_counter_ns()
+        if prefill_control_timing_audit:
+            after_p3_switch_ns = time.perf_counter_ns()
         self._validate_uvm_original_va_graph_replay_for_step(
             original_va_phase_mode=original_va_phase_mode,
             enabled_step_phase=enabled_step_phase,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
         )
-        after_replay_validation_ns = time.perf_counter_ns()
+        if time_submission:
+            after_replay_validation_ns = time.perf_counter_ns()
         if prefill_gpu_event_timing_audit:
             gpu_timing_events[0].record()
         with (
@@ -4020,7 +4016,8 @@ class GPUModelRunner(
                 )
         if prefill_gpu_event_timing_audit:
             gpu_timing_events[1].record()
-        after_model_submit_ns = time.perf_counter_ns()
+        if time_submission:
+            after_model_submit_ns = time.perf_counter_ns()
         if prefill_control_timing_audit:
             logger.info(
                 "UVM_PREFILL_CONTROL_TIMING original_va_switch_us=%.3f "
@@ -4032,10 +4029,7 @@ class GPUModelRunner(
                 (after_model_submit_ns - after_replay_validation_ns) / 1e3,
                 (after_model_submit_ns - control_started_ns) / 1e3,
             )
-        if (
-            prefill_pregraph_timing_audit
-            and enabled_step_phase == "enabled:prefill_step"
-        ):
+        if prefill_pregraph_timing_audit and is_prefill:
             logger.info(
                 "PREFILL_PREGRAPH_TIMING update_states_us=%.3f "
                 "pre_prepare_us=%.3f prepare_inputs_us=%.3f "
@@ -4124,12 +4118,12 @@ class GPUModelRunner(
             gpu_timing_events[2].record()
 
         retain_prefill_graph_metadata = (
-            self._env_flag_enabled(
+            is_prefill
+            and cudagraph_runtime_mode != CUDAGraphMode.NONE
+            and self._env_flag_enabled(
                 "VLLM_TRITON_MLA_EXPERIMENTAL_FULL_CUDAGRAPH",
                 default=False,
             )
-            and enabled_step_phase == "enabled:prefill_step"
-            and cudagraph_runtime_mode != CUDAGraphMode.NONE
         )
         self.execute_model_state = ExecuteModelState(
             scheduler_output,
@@ -4141,6 +4135,7 @@ class GPUModelRunner(
             sample_hidden_states,
             aux_hidden_states,
             ec_connector_output,
+            enabled_step_phase,
         )
         self.kv_connector_output = kv_connector_output
         return None
@@ -4149,10 +4144,15 @@ class GPUModelRunner(
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors:
-        sample_timing_audit = self._env_flag_enabled(
-            "VLLM_PREFILL_SAMPLE_TIMING_AUDIT", default=False
+        sample_timing_audit = (
+            self.execute_model_state is not None
+            and self.execute_model_state.step_phase == "enabled:prefill_step"
+            and self._env_flag_enabled(
+                "VLLM_PREFILL_SAMPLE_TIMING_AUDIT", default=False
+            )
         )
-        sample_started_ns = time.perf_counter_ns()
+        if sample_timing_audit:
+            sample_started_ns = time.perf_counter_ns()
         kv_connector_output = self.kv_connector_output
         self.kv_connector_output = None
 
@@ -4181,6 +4181,7 @@ class GPUModelRunner(
             sample_hidden_states,
             aux_hidden_states,
             ec_connector_output,
+            step_phase,
         ) = self.execute_model_state
         # Clear ephemeral state.
         self.execute_model_state = None
@@ -4197,18 +4198,18 @@ class GPUModelRunner(
                 scheduler_output, grammar_output, self.input_batch, logits
             )
 
-        step_phase = self._uvm_enabled_step_phase(scheduler_output)
-        before_sample_ns = time.perf_counter_ns()
+        if sample_timing_audit:
+            before_sample_ns = time.perf_counter_ns()
         with (
             uvm_allocation_phase(step_phase),
             record_function_or_nullcontext("gpu_model_runner: sample"),
         ):
             sampler_output = self._sample(logits, spec_decode_metadata)
-        if sample_timing_audit and step_phase == "enabled:prefill_step":
+        if sample_timing_audit:
             gpu_timing_events = getattr(self, "_prefill_gpu_timing_events", None)
             if gpu_timing_events is not None:
                 gpu_timing_events[3].record()
-        after_sample_ns = time.perf_counter_ns()
+            after_sample_ns = time.perf_counter_ns()
 
         self.input_batch.prev_sampled_token_ids = None
 
@@ -4271,7 +4272,8 @@ class GPUModelRunner(
                     next_token_ids, valid_sampled_tokens_count
                 )
 
-        before_bookkeeping_ns = time.perf_counter_ns()
+        if sample_timing_audit:
+            before_bookkeeping_ns = time.perf_counter_ns()
         with record_function_or_nullcontext("gpu_model_runner: bookkeep"):
             (
                 num_nans_in_logits,
@@ -4289,12 +4291,13 @@ class GPUModelRunner(
                 scheduler_output.total_num_scheduled_tokens,
                 spec_decode_metadata,
             )
-        after_bookkeeping_ns = time.perf_counter_ns()
+        if sample_timing_audit:
+            after_bookkeeping_ns = time.perf_counter_ns()
         graph_gpu_ms = None
         logits_gpu_ms = None
         sampler_gpu_ms = None
         model_to_sampler_gpu_ms = None
-        if sample_timing_audit and step_phase == "enabled:prefill_step":
+        if sample_timing_audit:
             gpu_timing_events = getattr(self, "_prefill_gpu_timing_events", None)
             if gpu_timing_events is not None:
                 graph_gpu_ms = gpu_timing_events[0].elapsed_time(
@@ -4321,7 +4324,8 @@ class GPUModelRunner(
 
         with record_function_or_nullcontext("gpu_model_runner: eplb"):
             self.eplb_step()
-        after_eplb_ns = time.perf_counter_ns()
+        if sample_timing_audit:
+            after_eplb_ns = time.perf_counter_ns()
         with record_function_or_nullcontext("gpu_model_runner: ModelRunnerOutput"):
             output = ModelRunnerOutput(
                 req_ids=req_ids_output_copy,
@@ -4336,9 +4340,8 @@ class GPUModelRunner(
                 else None,
                 num_nans_in_logits=num_nans_in_logits,
             )
-        after_output_ns = time.perf_counter_ns()
-
-        if sample_timing_audit and step_phase == "enabled:prefill_step":
+        if sample_timing_audit:
+            after_output_ns = time.perf_counter_ns()
             logger.info(
                 "PREFILL_SAMPLE_TIMING setup_us=%.3f sample_submit_us=%.3f "
                 "pre_bookkeeping_us=%.3f bookkeeping_sync_us=%.3f "

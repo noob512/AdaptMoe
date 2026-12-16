@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from itertools import chain, islice
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -57,16 +58,21 @@ class BlockHashToBlockMap:
             BlockHashWithGroupId, KVCacheBlock | dict[int, KVCacheBlock]
         ] = {}
 
-    def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
-        """
-        Gets any block with the given block hash key.
-        """
+    def get_one_block(
+        self,
+        key: BlockHashWithGroupId,
+        *,
+        eligible: Callable[[KVCacheBlock], bool] | None = None,
+    ) -> KVCacheBlock | None:
+        """Return the first eligible copy without changing cache order."""
         blocks = self._cache.get(key)
-        if blocks is not None:
-            if isinstance(blocks, KVCacheBlock):
-                return blocks
-            if isinstance(blocks, dict):
-                return next(iter(blocks.values()))
+        if isinstance(blocks, KVCacheBlock):
+            return blocks if eligible is None or eligible(blocks) else None
+        if isinstance(blocks, dict):
+            for block in blocks.values():
+                if eligible is None or eligible(block):
+                    return block
+        elif blocks is not None:
             self._unexpected_blocks_type(blocks)
         return None
 
@@ -204,7 +210,12 @@ class BlockPool:
         count = min(missing, self.free_block_queue.num_free_blocks)
         if count == 0:
             return 0
-        blocks = self.free_block_queue.get_all_free_blocks()[-count:]
+        # Take only the required suffix. Preserve its original eviction order
+        # and finish reading the links before any removal.
+        blocks = list(
+            islice(self.free_block_queue.iter_free_blocks(reverse=True), count)
+        )
+        blocks.reverse()
         for block in blocks:
             self.free_block_queue.remove(block)
             block.free_queue_kind = "backup"
@@ -216,7 +227,7 @@ class BlockPool:
     ) -> list[KVCacheBlock] | None:
         """Get the cached block by the block hash for each group in
         `kv_cache_group_ids`, or None if cache miss for any group.
-        If there are duplicated blocks, we return the first block in the cache.
+        If there are duplicated blocks, return the first eligible copy.
 
         Args:
             block_hash: The hash value of the block.
@@ -225,33 +236,29 @@ class BlockPool:
         Returns:
             The cached blocks if exists, or None.
         """
-        if (
-            self.uvm_kv_runtime_policy is not None
-            and self.uvm_kv_runtime_policy.dynamic_pool_active()
-        ):
-            self.uvm_kv_runtime_policy.refresh_dynamic_pool_target(
-                self,
-                "prefix_cache_lookup",
-            )
+        policy = self.uvm_kv_runtime_policy
+        eligible = None
+        if policy is not None and policy.dynamic_pool_active():
+            policy.refresh_dynamic_pool_target(self, "prefix_cache_lookup")
+
+            def is_usable_copy(block: KVCacheBlock) -> bool:
+                # A hash can refer to several copies. An offline or reserved
+                # copy must not hide a later, GPU-eligible copy.
+                return (
+                    block.ref_cnt > 0 or block.free_queue_kind == "gpu"
+                ) and policy.is_block_id_allocatable(block.block_id)
+
+            eligible = is_usable_copy
+
         cached_blocks = []
         for group_id in kv_cache_group_ids:
             block_hash_with_group_id = make_block_hash_with_group_id(
                 block_hash, group_id
             )
             block = self.cached_block_hash_to_block.get_one_block(
-                block_hash_with_group_id
+                block_hash_with_group_id, eligible=eligible
             )
-            if not block:
-                return None
-            if (
-                self.uvm_kv_runtime_policy is not None
-                and self.uvm_kv_runtime_policy.dynamic_pool_active()
-                and not self.uvm_kv_runtime_policy.is_block_id_allocatable(
-                    block.block_id
-                )
-            ):
-                return None
-            if block.ref_cnt == 0 and block.free_queue_kind != "gpu":
+            if block is None:
                 return None
             cached_blocks.append(block)
         return cached_blocks
@@ -352,7 +359,7 @@ class BlockPool:
         Returns:
             A list of new block.
         """
-        if num_blocks > self.get_num_free_blocks():
+        if num_blocks < 0 or num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         dynamic_pool_active = (
@@ -360,24 +367,13 @@ class BlockPool:
             and self.uvm_kv_runtime_policy.dynamic_pool_active()
         )
         ret: list[KVCacheBlock] | None = None
+        backup_count = 0
         if dynamic_pool_active:
             ordinary = min(num_blocks, self.free_block_queue.num_free_blocks)
             ret = self.free_block_queue.popleft_n(ordinary)
-            for block in ret:
-                block.free_queue_kind = None
             backup_count = num_blocks - ordinary
             if backup_count:
-                backup = self.backup_block_queue.popleft_n(backup_count)
-                for block in backup:
-                    block.free_queue_kind = None
-                ret.extend(backup)
-                notify = getattr(
-                    self.uvm_kv_runtime_policy,
-                    "on_backup_blocks_activated",
-                    None,
-                )
-                if notify is not None:
-                    notify(backup_count, reason="get_new_blocks")
+                ret.extend(self.backup_block_queue.popleft_n(backup_count))
         elif self.uvm_kv_runtime_policy is not None:
             ret = self.uvm_kv_runtime_policy.select_free_blocks_for_allocation(
                 block_pool=self,
@@ -385,30 +381,28 @@ class BlockPool:
                 enable_caching=self.enable_caching,
             )
             if ret is not None:
+                if len(ret) != num_blocks:
+                    raise ValueError(
+                        f"Cannot get {num_blocks} free blocks from the dynamic pool"
+                    )
                 for block in ret:
                     self.free_block_queue.remove(block)
-                    block.free_queue_kind = None
         if ret is None:
             ret = self.free_block_queue.popleft_n(num_blocks)
-            for block in ret:
-                block.free_queue_kind = None
-        if len(ret) != num_blocks:
-            raise ValueError(
-                f"Cannot get {num_blocks} free blocks from the dynamic pool"
-            )
 
-        # In order to only iterate the list once, we duplicated code a bit
-        if self.enable_caching:
-            for block in ret:
+        for block in ret:
+            assert block.ref_cnt == 0
+            block.free_queue_kind = None
+            if self.enable_caching:
                 self._maybe_evict_cached_block(block)
-                assert block.ref_cnt == 0
-                block.ref_cnt += 1
-                block.lifecycle_state = "used_free"
-        else:
-            for block in ret:
-                assert block.ref_cnt == 0
-                block.ref_cnt += 1
-                block.lifecycle_state = "used_free"
+            block.ref_cnt = 1
+            block.lifecycle_state = "used_free"
+        if backup_count:
+            notify = getattr(
+                self.uvm_kv_runtime_policy, "on_backup_blocks_activated", None
+            )
+            if notify is not None:
+                notify(backup_count, reason="get_new_blocks")
         if self.uvm_kv_runtime_policy is not None:
             self.uvm_kv_runtime_policy.on_blocks_allocated(
                 blocks=ret,
@@ -463,13 +457,13 @@ class BlockPool:
             return 0
 
         evicted = 0
-        for block in self.free_block_queue.get_all_free_blocks():
-            if evicted >= max_blocks:
-                break
+        for block in self.free_block_queue.iter_free_blocks():
             if block.is_null or block.ref_cnt != 0 or block.block_hash is None:
                 continue
             if self._maybe_evict_cached_block(block):
                 evicted += 1
+                if evicted == max_blocks:
+                    break
         return evicted
 
     def touch(self, blocks: tuple[Sequence[KVCacheBlock], ...]) -> None:
@@ -502,39 +496,31 @@ class BlockPool:
             ordered_blocks: A list of blocks to free ordered by their eviction
                 priority.
         """
-        # Materialize the iterable to allow multiple passes.
-        blocks_list = list(ordered_blocks)
-        for block in blocks_list:
-            block.ref_cnt -= 1
-            if block.ref_cnt == 0 and not block.is_null:
-                block.lifecycle_state = "used_free"
-        released = [
-            block
-            for block in blocks_list
-            if block.ref_cnt == 0 and not block.is_null
-        ]
+        policy = self.uvm_kv_runtime_policy
+        if policy is not None and not policy.dynamic_pool_active():
+            policy = None
         gpu_blocks: list[KVCacheBlock] = []
         offline_blocks: list[KVCacheBlock] = []
-        dynamic_pool_active = (
-            self.uvm_kv_runtime_policy is not None
-            and self.uvm_kv_runtime_policy.dynamic_pool_active()
-        )
-        for block in released:
-            if (
-                dynamic_pool_active
-                and not self.uvm_kv_runtime_policy.is_block_id_allocatable(
-                    block.block_id
-                )
+        for block in ordered_blocks:
+            block.ref_cnt -= 1
+            # A shared block can occur more than once. Enqueue it only on
+            # the transition to zero references, in final-release order.
+            if block.ref_cnt != 0 or block.is_null:
+                continue
+            if policy is not None and not policy.is_block_id_allocatable(
+                block.block_id
             ):
                 block.lifecycle_state = "cpu_offloaded"
                 block.free_queue_kind = "offline"
                 offline_blocks.append(block)
             else:
+                block.lifecycle_state = "used_free"
                 block.free_queue_kind = "gpu"
                 gpu_blocks.append(block)
         self.free_block_queue.append_n(gpu_blocks)
-        self.offline_block_queue.append_n(offline_blocks)
-        self._refill_uvm_backup_queue()
+        if policy is not None:
+            self.offline_block_queue.append_n(offline_blocks)
+            self._refill_uvm_backup_queue()
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -586,6 +572,11 @@ class BlockPool:
                 self,
                 "block_pool_free_count",
             )
+        return self.num_free_gpu_blocks
+
+    @property
+    def num_free_gpu_blocks(self) -> int:
+        """Count current GPU queues without polling the resize controller."""
         return (
             self.free_block_queue.num_free_blocks
             + self.backup_block_queue.num_free_blocks
@@ -664,56 +655,59 @@ class BlockPool:
         both counts and block ids: an E2E qualification must prove queue
         disjointness and whole-pool conservation, not merely plausible totals.
         """
-        gpu_ids = [
-            int(block.block_id)
-            for block in self.free_block_queue.get_all_free_blocks()
-        ]
-        backup_ids = [
-            int(block.block_id)
-            for block in self.backup_block_queue.get_all_free_blocks()
-        ]
-        offline_ids = [
-            int(block.block_id)
-            for block in self.offline_block_queue.get_all_free_blocks()
-        ]
-        active_ids = [
-            int(block.block_id)
-            for block in self.blocks
-            if not block.is_null and int(block.ref_cnt) > 0
-        ]
-        null_ids = [int(block.block_id) for block in self.blocks if block.is_null]
-        unqueued_free_ids = [
-            int(block.block_id)
-            for block in self.blocks
+        # Walk each list once with a bound. A damaged link must fail the
+        # audit instead of hanging the scheduler.
+        blocks = self.blocks
+        total = self.num_gpu_blocks
+        membership_matches = True
+        links_ok = len(blocks) == total
+        gpu_ids: list[int] = []
+        backup_ids: list[int] = []
+        offline_ids: list[int] = []
+        for queue, kind, ids in (
+            (self.free_block_queue, "gpu", gpu_ids),
+            (self.backup_block_queue, "backup", backup_ids),
+            (self.offline_block_queue, "offline", offline_ids),
+        ):
+            previous = queue.fake_free_list_head
+            tail = queue.fake_free_list_tail
+            for _ in range(min(queue.num_free_blocks, total)):
+                block = previous.next_free_block
+                if (
+                    block is None
+                    or block is tail
+                    or block.prev_free_block is not previous
+                ):
+                    links_ok = False
+                    break
+                block_id = block.block_id
+                if not 0 <= block_id < len(blocks) or blocks[block_id] is not block:
+                    links_ok = False
+                    break
+                if block.free_queue_kind != kind:
+                    membership_matches = False
+                ids.append(block_id)
+                previous = block
             if (
-                not block.is_null
-                and int(block.ref_cnt) == 0
-                and block.free_queue_kind is None
-            )
-        ]
+                previous.next_free_block is not tail
+                or tail.prev_free_block is not previous
+                or len(ids) != queue.num_free_blocks
+            ):
+                links_ok = False
 
-        partitions = {
-            "gpu_free": gpu_ids,
-            "gpu_backup": backup_ids,
-            "cpu_offline": offline_ids,
-            "active": active_ids,
-            "null": null_ids,
-        }
-        flattened = [
-            block_id for block_ids in partitions.values() for block_id in block_ids
-        ]
-        unique_ids = set(flattened)
-        membership_matches = all(
-            all(
-                self.blocks[block_id].free_queue_kind == queue_kind
-                for block_id in block_ids
-            )
-            for queue_kind, block_ids in (
-                ("gpu", gpu_ids),
-                ("backup", backup_ids),
-                ("offline", offline_ids),
-            )
-        )
+        active_ids: list[int] = []
+        null_ids: list[int] = []
+        unqueued_free_ids: list[int] = []
+        for index, block in enumerate(blocks):
+            if block.block_id != index or (not block.is_null and block.ref_cnt < 0):
+                links_ok = False
+            if block.is_null:
+                null_ids.append(block.block_id)
+            elif block.ref_cnt > 0:
+                active_ids.append(block.block_id)
+            elif block.free_queue_kind is None:
+                unqueued_free_ids.append(block.block_id)
+
         applied_target = (
             int(
                 getattr(
@@ -739,12 +733,23 @@ class BlockPool:
             applied_target - tail_free_start_block_id + 1,
             0,
         )
-        gpu_resident_free_ids = gpu_ids + backup_ids
-        all_ids = set(range(self.num_gpu_blocks))
-        duplicate_memberships = len(flattened) - len(unique_ids)
+        min_free_id = min(chain(gpu_ids, backup_ids), default=None)
+        # All IDs were checked against the dense block table above. One
+        # unique entry per block therefore proves whole-pool conservation.
+        accounted = (
+            len(gpu_ids)
+            + len(backup_ids)
+            + len(offline_ids)
+            + len(active_ids)
+            + len(null_ids)
+        )
+        unique_ids = set(gpu_ids)
+        unique_ids.update(backup_ids, offline_ids, active_ids, null_ids)
+        duplicate_memberships = accounted - len(unique_ids)
         invariant_ok = (
-            duplicate_memberships == 0
-            and unique_ids == all_ids
+            links_ok
+            and duplicate_memberships == 0
+            and len(unique_ids) == total
             and not unqueued_free_ids
             and membership_matches
             and len(null_ids) == 1
@@ -763,9 +768,9 @@ class BlockPool:
             "max_active_block_id": max_active_block_id,
             "tail_free_start_block_id": tail_free_start_block_id,
             "tail_free_block_count": tail_free_block_count,
-            "min_gpu_free_block_id": min(gpu_resident_free_ids, default=None),
+            "min_gpu_free_block_id": min_free_id,
             "null_blocks": len(null_ids),
-            "accounted_blocks": len(flattened),
+            "accounted_blocks": accounted,
             "duplicate_memberships": duplicate_memberships,
             "membership_matches_queue_kind": membership_matches,
             "unqueued_free_block_ids": unqueued_free_ids,
@@ -796,7 +801,7 @@ class BlockPool:
             total_gpu_blocks = self.num_gpu_blocks - 1
         if not total_gpu_blocks:
             return 0
-        return 1.0 - (self.get_num_free_blocks() / total_gpu_blocks)
+        return 1.0 - (self.num_free_gpu_blocks / total_gpu_blocks)
 
     def take_events(self) -> list[KVCacheEvent]:
         """Atomically takes all events and clears the queue.

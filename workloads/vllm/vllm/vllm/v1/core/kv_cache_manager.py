@@ -333,7 +333,10 @@ class KVCacheManager:
 
     def _maybe_protect_active_kv_blocks(self, request_id: str, reason: str) -> None:
         """Submit active KV protection for the request's current block table."""
-        self.uvm_kv_runtime_policy.protect_active_blocks(
+        policy = self.uvm_kv_runtime_policy
+        if not policy.active or not policy.active_protect_enable:
+            return
+        policy.protect_active_blocks(
             request_id=request_id,
             blocks_by_group=self.coordinator.get_blocks(request_id),
             reason=reason,

@@ -18,7 +18,12 @@ from vllm.device_allocator.uvm import (
     batch_prefetch_ranges_to_device_with_executor,
 )
 from vllm.device_allocator.uvm_policy_runtime import get_uvm_policy_runtime
-from vllm.device_allocator.uvm_region import LogicalKVBlock, PhysicalKVSpan, RegionState
+from vllm.device_allocator.uvm_region import (
+    LogicalKVBlock,
+    PhysicalKVSpan,
+    RegionState,
+    coalesce_kv_block_ids,
+)
 from vllm.device_allocator.uvm_unified_residency_controller import (
     get_uvm_unified_residency_controller,
 )
@@ -29,22 +34,6 @@ logger = init_logger(__name__)
 
 _KV_PHYSICAL_RANGE_LOCK = threading.Lock()
 _KV_PHYSICAL_RANGE_RECORDS: dict[str, PhysicalKVSpan] = {}
-
-
-def _coalesce_block_ids(block_ids: list[int]) -> list[tuple[int, int]]:
-    ids = sorted({int(block_id) for block_id in block_ids if int(block_id) > 0})
-    if not ids:
-        return []
-    ranges: list[tuple[int, int]] = []
-    start = prev = ids[0]
-    for block_id in ids[1:]:
-        if block_id == prev + 1:
-            prev = block_id
-            continue
-        ranges.append((start, prev))
-        start = prev = block_id
-    ranges.append((start, prev))
-    return ranges
 
 
 def register_uvm_kv_cache_physical_ranges(
@@ -116,15 +105,18 @@ def collect_uvm_kv_cache_physical_ranges_for_blocks(
     with _KV_PHYSICAL_RANGE_LOCK:
         spans = list(_KV_PHYSICAL_RANGE_RECORDS.values())
 
-    ranges: list[tuple[int, int]] = []
-    seen_ranges: set[tuple[int, int]] = set()
-    for span in spans:
-        for span_range in span.ranges_for_blocks(block_ids):
-            if span_range in seen_ranges:
-                continue
-            seen_ranges.add(span_range)
-            ranges.append(span_range)
-    return ranges
+    if not spans:
+        return []
+    # All layers share the same block coordinates, but can have different
+    # page sizes and upper limits. Preserve first-seen address order.
+    runs = coalesce_kv_block_ids(block_ids, include_null=True)
+    return list(
+        dict.fromkeys(
+            address_range
+            for span in spans
+            for address_range in span.ranges_for_block_runs(runs)
+        )
+    )
 
 
 def _read_bool_env(name: str, default: bool = False) -> bool:
@@ -416,7 +408,7 @@ class UvmKvRuntimePolicy:
             block_pool=block_pool,
             reason="allocatable_free_blocks",
         )
-        return int(block_pool.get_num_free_blocks())
+        return block_pool.num_free_gpu_blocks
 
     def on_backup_blocks_activated(self, count: int, *, reason: str) -> None:
         """Publish a one-shot pressure signal when the GPU reserve is used."""
@@ -513,6 +505,18 @@ class UvmKvRuntimePolicy:
             "apply_result": apply_result,
         }
 
+    def _get_or_create_logical_block(
+        self, group_id: int, block_id: int
+    ) -> LogicalKVBlock:
+        # Registration normally populated the entry already. setdefault
+        # would construct and normalize a throwaway block on every hit.
+        key = (group_id, block_id)
+        logical = self._logical_kv_blocks.get(key)
+        if logical is None:
+            logical = LogicalKVBlock(group_id, block_id)
+            self._logical_kv_blocks[key] = logical
+        return logical
+
     def prefetch_kv_blocks_from_unified(
         self,
         block_specs: list[dict[str, int | None]],
@@ -552,10 +556,7 @@ class UvmKvRuntimePolicy:
                     pass
             for group_id in group_ids:
                 region_id = f"kv:{group_id}:{block_id}"
-                logical = self._logical_kv_blocks.setdefault(
-                    (group_id, block_id),
-                    LogicalKVBlock(group_id, block_id, state=RegionState.UNKNOWN),
-                )
+                logical = self._get_or_create_logical_block(group_id, block_id)
                 before_state = logical.state.value
                 logical.state = RegionState.GPU
                 records.append(
@@ -605,54 +606,49 @@ class UvmKvRuntimePolicy:
             block_pool=block_pool,
             reason="select_free_blocks_for_allocation",
         )
-        try:
-            free_blocks = block_pool.free_block_queue.get_all_free_blocks()
-        except Exception:  # pragma: no cover - defensive queue path.
-            return None
-
-        if len(free_blocks) < num_blocks:
+        queue = block_pool.free_block_queue
+        if queue.num_free_blocks < num_blocks:
             return [] if dynamic_active else None
 
         gpu_fresh_blocks: list[Any] = []
         gpu_warm_blocks: list[Any] = []
         unknown_blocks: list[Any] = []
         cpu_blocks: list[Any] = []
-        for block in free_blocks:
-            block_id = int(getattr(block, "block_id", -1))
-            safe = (
-                block_id >= 0
-                and not bool(getattr(block, "is_null", False))
-                and getattr(block, "ref_cnt", None) == 0
-            )
-            if not safe:
+        skip_cached = enable_caching and not self.prefer_gpu_resident_allow_cached
+        for block in queue.iter_free_blocks():
+            # Once GPU candidates cover the request, only a fresh GPU block
+            # could displace one. Skip per-group lookups for used blocks.
+            fresh = self._kv_block_lifecycle_class(block) == "never_used"
+            if not fresh and len(gpu_fresh_blocks) + len(gpu_warm_blocks) >= num_blocks:
+                continue
+            block_id = block.block_id
+            if block_id < 0 or block.is_null or block.ref_cnt != 0:
                 continue
             if dynamic_active and not self._dynamic_pool_block_id_allocatable(block_id):
                 continue
-            if (
-                enable_caching
-                and not self.prefer_gpu_resident_allow_cached
-                and getattr(block, "block_hash", None) is not None
-            ):
+            if skip_cached and block.block_hash is not None:
                 continue
 
             state = self._kv_block_residency_class(block_id)
             if state == "gpu":
-                lifecycle_state = self._kv_block_lifecycle_class(block)
-                if lifecycle_state == "never_used":
+                if fresh:
                     gpu_fresh_blocks.append(block)
+                    if len(gpu_fresh_blocks) == num_blocks:
+                        return gpu_fresh_blocks
                 else:
                     gpu_warm_blocks.append(block)
             elif state == "cpu":
-                cpu_blocks.append(block)
-            else:
+                if len(cpu_blocks) < num_blocks:
+                    cpu_blocks.append(block)
+            elif len(unknown_blocks) < num_blocks:
                 unknown_blocks.append(block)
 
-        selected = (
-            gpu_fresh_blocks + gpu_warm_blocks + unknown_blocks + cpu_blocks
-        )[:num_blocks]
-        if len(selected) != num_blocks:
-            return [] if dynamic_active else None
-        return selected
+        selected = gpu_fresh_blocks
+        for bucket in (gpu_warm_blocks, unknown_blocks, cpu_blocks):
+            selected.extend(bucket[:num_blocks - len(selected)])
+            if len(selected) == num_blocks:
+                return selected
+        return [] if dynamic_active else None
 
     def _clamp_dynamic_pool_target(self, target_blocks: int) -> int:
         return min(max(int(target_blocks or 0), 0), self.total_blocks)
@@ -717,6 +713,17 @@ class UvmKvRuntimePolicy:
         if target != self.dynamic_pool_target_blocks:
             self.dynamic_pool_target_blocks = target
             self._dynamic_pool_generation += 1
+        # Poll both control sources first. A matching target alone is not
+        # enough to skip a retry after a partial or external migration.
+        if (
+            target == self._dynamic_pool_applied_target_blocks
+            and not getattr(self, "_dynamic_pool_reconciliation_block_ids", None)
+            and not getattr(self, "_dynamic_pool_reconciliation_needed", False)
+            and not getattr(
+                self, "_dynamic_pool_external_reconciliation_required", False
+            )
+        ):
+            return
         self._ensure_dynamic_pool_applied(block_pool=block_pool, reason=reason)
 
     def _parse_dynamic_pool_control(self, raw_value: str) -> int | None:
@@ -751,10 +758,10 @@ class UvmKvRuntimePolicy:
         block_ids: list[int],
         direction: str,
     ) -> dict[str, Any]:
-        unique_block_ids = sorted(
-            {int(block_id) for block_id in block_ids if block_id > 0}
-        )
-        if not unique_block_ids:
+        # The collector sorts and deduplicates across layers. Only filter
+        # reserved IDs here, since initialization can legitimately request 0.
+        usable_ids = [block_id for block_id in block_ids if block_id > 0]
+        if not usable_ids:
             return {
                 "ok": True,
                 "reason": "no_blocks",
@@ -767,7 +774,7 @@ class UvmKvRuntimePolicy:
                 "made_progress": False,
             }
 
-        ranges = collect_uvm_kv_cache_physical_ranges_for_blocks(unique_block_ids)
+        ranges = collect_uvm_kv_cache_physical_ranges_for_blocks(usable_ids)
         if not ranges:
             return {
                 "ok": False,
@@ -1291,7 +1298,7 @@ class UvmKvRuntimePolicy:
         gpu: bool,
     ) -> None:
         desired_queue = "gpu" if gpu else "offline"
-        for first_block, last_block in _coalesce_block_ids(block_ids):
+        for first_block, last_block in coalesce_kv_block_ids(block_ids):
             if not any(
                 getattr(blocks[block_id], "free_queue_kind", None)
                 != desired_queue
@@ -1327,10 +1334,7 @@ class UvmKvRuntimePolicy:
             self._dynamic_pool_saved_lifecycle[block_id] = previous_lifecycle
         block.lifecycle_state = "cpu_offloaded"
         for group_id in range(self.num_kv_cache_groups):
-            logical = self._logical_kv_blocks.setdefault(
-                (group_id, block_id),
-                LogicalKVBlock(group_id, block_id),
-            )
+            logical = self._get_or_create_logical_block(group_id, block_id)
             if logical.state == RegionState.CPU:
                 continue
             logical.state = RegionState.CPU
@@ -1351,10 +1355,7 @@ class UvmKvRuntimePolicy:
             restored_lifecycle = "used_free"
         block.lifecycle_state = restored_lifecycle
         for group_id in range(self.num_kv_cache_groups):
-            logical = self._logical_kv_blocks.setdefault(
-                (group_id, block_id),
-                LogicalKVBlock(group_id, block_id),
-            )
+            logical = self._get_or_create_logical_block(group_id, block_id)
             if logical.state == RegionState.GPU:
                 continue
             logical.state = RegionState.GPU
@@ -1364,10 +1365,7 @@ class UvmKvRuntimePolicy:
     def _mark_dynamic_pool_block_unknown(self, *, block: Any) -> None:
         block_id = int(getattr(block, "block_id", -1))
         for group_id in range(self.num_kv_cache_groups):
-            logical = self._logical_kv_blocks.setdefault(
-                (group_id, block_id),
-                LogicalKVBlock(group_id, block_id),
-            )
+            logical = self._get_or_create_logical_block(group_id, block_id)
             logical.state = RegionState.UNKNOWN
             logical.lifecycle_state = self._kv_block_lifecycle_class(block)
             logical.ref_cnt = getattr(block, "ref_cnt", None)
@@ -1418,11 +1416,9 @@ class UvmKvRuntimePolicy:
         block_pool: Any,
     ) -> bool:
         """Decide whether new KV block admission is allowed."""
-        if num_blocks_to_allocate <= 0:
+        if num_blocks_to_allocate <= 0 or not self.active or self.budget_blocks <= 0:
             return True
         pressure = self._pressure_snapshot(block_pool, num_blocks_to_allocate)
-        if not self.active:
-            return True
         over_budget = bool(pressure["over_budget"])
         if over_budget:
             self._maybe_execute_prefix_eviction(
@@ -1438,12 +1434,15 @@ class UvmKvRuntimePolicy:
         self, block_pool: Any, num_blocks_to_allocate: int
     ) -> dict[str, Any]:
         physical_total_blocks = max(getattr(block_pool, "num_gpu_blocks", 0) - 1, 0)
-        total_blocks = (
-            self.get_effective_num_gpu_blocks(block_pool)
-            if self.dynamic_pool_active()
-            else physical_total_blocks
-        )
-        free_blocks = max(block_pool.get_num_free_blocks(), 0)
+        dynamic = self.dynamic_pool_active()
+        if dynamic:
+            # Read both counts from one resize generation.
+            total_blocks = self.get_effective_num_gpu_blocks(block_pool)
+            free_blocks = block_pool.num_free_gpu_blocks
+        else:
+            total_blocks = physical_total_blocks
+            free_blocks = block_pool.get_num_free_blocks()
+        free_blocks = max(free_blocks, 0)
         used_blocks = max(total_blocks - free_blocks, 0)
         projected_used_blocks = used_blocks + max(num_blocks_to_allocate, 0)
         budget_blocks = self.budget_blocks
@@ -1458,11 +1457,9 @@ class UvmKvRuntimePolicy:
             "bytes_per_block": self.bytes_per_block,
             "total_blocks": total_blocks,
             "physical_total_blocks": physical_total_blocks,
-            "dynamic_pool_enable": self.dynamic_pool_active(),
+            "dynamic_pool_enable": dynamic,
             "dynamic_pool_target_blocks": (
-                self.dynamic_pool_target_blocks
-                if self.dynamic_pool_active()
-                else None
+                self.dynamic_pool_target_blocks if dynamic else None
             ),
             "free_blocks": free_blocks,
             "used_blocks": used_blocks,
@@ -1506,19 +1503,20 @@ class UvmKvRuntimePolicy:
                     continue
                 region_id = f"kv:{group_id}:{block_id}"
                 active_region_ids.add(region_id)
-                candidates.append((group_id, block_id, block, region_id))
+                # The runtime still needs all active IDs for its scope.
+                if (
+                    self.active_protect_max_blocks <= 0
+                    or len(candidates) < self.active_protect_max_blocks
+                ):
+                    candidates.append((group_id, block_id, block, region_id))
 
-        if self.active_protect_max_blocks > 0:
-            candidates = candidates[: self.active_protect_max_blocks]
         if not candidates:
             return
 
+        size_bytes = int(self.bytes_per_group_block)
+        scope_key = f"kv_active:{request_id}"
         for group_id, block_id, block, region_id in candidates:
-            size_bytes = int(self.bytes_per_group_block)
-            logical = self._logical_kv_blocks.setdefault(
-                (group_id, block_id),
-                LogicalKVBlock(group_id, block_id),
-            )
+            logical = self._get_or_create_logical_block(group_id, block_id)
             logical.state = RegionState.GPU
             logical.lifecycle_state = self._kv_block_lifecycle_class(block)
             logical.ref_cnt = getattr(block, "ref_cnt", None)
@@ -1530,7 +1528,7 @@ class UvmKvRuntimePolicy:
                 ranges=None,
                 mode=self.active_protect_mode,
                 device=self.active_protect_device,
-                scope_key=f"kv_active:{request_id}",
+                scope_key=scope_key,
                 active_region_ids=active_region_ids,
             )
 

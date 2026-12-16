@@ -8,7 +8,8 @@ import json
 import os
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from bisect import bisect_right
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, overload
@@ -1813,6 +1814,37 @@ def use_uvm_expert_weight_allocation(
     return True
 
 
+def get_cpu_offload_uvm_original_va_runtime_state() -> dict[str, Any]:
+    """Return the small state contract needed at scheduler boundaries.
+
+    The full diagnostics function intentionally materializes every binding,
+    consumer range, plan class, and transition history for audits. Scheduler
+    hot paths only need the lifecycle contract below, so keep this snapshot
+    constant-time with respect to model size and history length.
+    """
+    with _CPU_OFFLOAD_UVM_STATIC_ALIAS_LOCK:
+        state = _CPU_OFFLOAD_UVM_STATIC_ALIAS_STATE
+        return {
+            "enabled": bool(_CPU_OFFLOAD_GRAPH_STATIC_ALIAS),
+            "backend": (
+                _CPU_OFFLOAD_GRAPH_STATIC_ALIAS_BACKEND
+                if _CPU_OFFLOAD_GRAPH_STATIC_ALIAS
+                else None
+            ),
+            "lifecycle_state": state,
+            "sealed": state == "sealed",
+            "parked": state == "remote_parked",
+            "session_id": int(_CPU_OFFLOAD_UVM_STATIC_ALIAS_SESSION_ID),
+            "remote_map_active": bool(_CPU_OFFLOAD_UVM_REMOTE_MAP_ACTIVE),
+            "remote_graph_captured": bool(_CPU_OFFLOAD_UVM_REMOTE_GRAPH_CAPTURED),
+            "active_driver_backing_bytes": int(
+                _CPU_OFFLOAD_GRAPH_STATIC_ALIAS_BACKING_BYTES
+                if state in ("sealed", "remote_parked")
+                else 0
+            ),
+        }
+
+
 def get_cpu_offload_graph_static_alias_diagnostics() -> dict[str, Any]:
     """Return read-only process-local counters and immutable alias VAs."""
     arenas: list[dict[str, Any]] = []
@@ -1899,17 +1931,8 @@ def get_cpu_offload_graph_static_alias_diagnostics() -> dict[str, Any]:
             }
         )
     return {
-        "enabled": bool(_CPU_OFFLOAD_GRAPH_STATIC_ALIAS),
-        "backend": (
-            _CPU_OFFLOAD_GRAPH_STATIC_ALIAS_BACKEND
-            if _CPU_OFFLOAD_GRAPH_STATIC_ALIAS
-            else None
-        ),
-        "lifecycle_state": _CPU_OFFLOAD_UVM_STATIC_ALIAS_STATE,
-        "sealed": _CPU_OFFLOAD_UVM_STATIC_ALIAS_STATE == "sealed",
+        **get_cpu_offload_uvm_original_va_runtime_state(),
         "park_resume_enabled": bool(_CPU_OFFLOAD_UVM_PARK_RESUME_ENABLED),
-        "parked": _CPU_OFFLOAD_UVM_STATIC_ALIAS_STATE == "remote_parked",
-        "session_id": int(_CPU_OFFLOAD_UVM_STATIC_ALIAS_SESSION_ID),
         "original_vas": original_vas,
         "source_vas": source_vas,
         "expert_plan_file": (
@@ -1977,7 +2000,6 @@ def get_cpu_offload_graph_static_alias_diagnostics() -> dict[str, Any]:
         ),
         "capture_topology": _CPU_OFFLOAD_UVM_CAPTURE_TOPOLOGY,
         "capture_success_count": int(_CPU_OFFLOAD_UVM_CAPTURE_SUCCESS_COUNT),
-        "remote_graph_captured": bool(_CPU_OFFLOAD_UVM_REMOTE_GRAPH_CAPTURED),
         "remote_graph_certificate": _CPU_OFFLOAD_UVM_REMOTE_GRAPH_CERTIFICATE,
         "alias_graph_captured": bool(_CPU_OFFLOAD_UVM_ALIAS_GRAPH_CAPTURED),
         "alias_graphs_destroyed": bool(
@@ -1994,7 +2016,6 @@ def get_cpu_offload_graph_static_alias_diagnostics() -> dict[str, Any]:
         "capture_actual_h2d_bytes": int(
             _CPU_OFFLOAD_UVM_CAPTURE_ACTUAL_H2D_BYTES
         ),
-        "remote_map_active": bool(_CPU_OFFLOAD_UVM_REMOTE_MAP_ACTIVE),
         "remote_map_result": _CPU_OFFLOAD_UVM_REMOTE_MAP_RESULT,
         "remote_map_history": tuple(_CPU_OFFLOAD_UVM_REMOTE_MAP_HISTORY),
         "profile_all_remote_active": bool(
@@ -2039,12 +2060,6 @@ def get_cpu_offload_graph_static_alias_diagnostics() -> dict[str, Any]:
         ),
         "graph_certificate_classes": tuple(
             sorted(_CPU_OFFLOAD_UVM_GRAPH_CERTIFICATES_BY_CLASS)
-        ),
-        "active_driver_backing_bytes": int(
-            _CPU_OFFLOAD_GRAPH_STATIC_ALIAS_BACKING_BYTES
-            if _CPU_OFFLOAD_UVM_STATIC_ALIAS_STATE
-            in ("sealed", "remote_parked")
-            else 0
         ),
     }
 
@@ -2736,9 +2751,10 @@ def _uvm_original_alias_envelope_expert_count(
 def _uvm_original_alias_binding_upload_view(
     binding: _UvmOriginalAliasBinding,
 ) -> torch.Tensor:
-    if binding.expert_ids is None:
-        return binding.arena.upload
-    return binding.arena.upload.narrow(0, 0, len(binding.expert_ids))
+    upload = binding.arena.upload
+    if binding.expert_ids is None or len(binding.expert_ids) == upload.size(0):
+        return upload
+    return upload.narrow(0, 0, len(binding.expert_ids))
 
 
 def _uvm_original_alias_binding_source_view(
@@ -2748,7 +2764,7 @@ def _uvm_original_alias_binding_source_view(
         raise RuntimeError(
             f"Pinned source is absent for {binding.full_parameter_name!r}"
         )
-    if binding.expert_ids is None:
+    if binding.expert_ids is None or len(binding.expert_ids) == binding.source.size(0):
         return binding.source
     return binding.source.narrow(0, 0, len(binding.expert_ids))
 
@@ -2932,6 +2948,54 @@ def _uvm_original_alias_plan_class_shadow_records(
     return tuple(records)
 
 
+def _uvm_original_alias_merge_ranges(
+    ranges: Iterable[tuple[int, int]],
+    *,
+    validate_as: str | None = None,
+) -> list[tuple[int, int]]:
+    """Union positive-length (base, size) ranges, including adjacent spans."""
+    merged: list[tuple[int, int]] = []
+    for base, size in sorted(
+        (int(base), int(size)) for base, size in ranges if int(size) > 0
+    ):
+        if validate_as is not None and base <= 0:
+            raise ValueError(f"{validate_as} UVM range has invalid geometry")
+        if merged:
+            start, length = merged[-1]
+            if base <= start + length:
+                merged[-1] = (start, max(length, base + size - start))
+                continue
+        merged.append((base, size))
+    return merged
+
+
+def _uvm_original_alias_overlaps(
+    ranges: Iterable[tuple[int, int]],
+    merged: list[tuple[int, int]],
+    *,
+    validate_source: bool = False,
+) -> Iterator[tuple[int, int]]:
+    """Clip each source independently so repeated queries retain multiplicity.
+
+    The merged coverage has strictly increasing exclusive ends. Source addresses
+    can arrive in layer order, so binary search each start independently.
+    """
+    ends = [base + size for base, size in merged]
+    for raw_base, raw_length in ranges:
+        base, length = int(raw_base), int(raw_length)
+        if validate_source and (base <= 0 or length <= 0):
+            raise ValueError("Source UVM range has invalid geometry")
+        end = base + length
+        for index in range(bisect_right(ends, base), len(merged)):
+            start = merged[index][0]
+            if start >= end:
+                break
+            left = max(base, start)
+            right = min(end, ends[index])
+            if right > left:
+                yield left, right - left
+
+
 def _uvm_original_alias_expected_shadow_cpu_bytes(
     ranges: Iterable[tuple[int, int]],
     *,
@@ -2965,9 +3029,7 @@ def _uvm_original_alias_expected_shadow_cpu_bytes(
                     int(binding.consumer.data_ptr()),
                     int(binding.consumer.numel() * binding.consumer.element_size()),
                 )
-                for _, binding in sorted(
-                    _CPU_OFFLOAD_UVM_STATIC_ALIAS_BINDINGS.items()
-                )
+                for _, binding in sorted(_CPU_OFFLOAD_UVM_STATIC_ALIAS_BINDINGS.items())
             )
             shadow_bytes = sum(length for _, length in shadow_ranges)
             if (
@@ -2985,39 +3047,10 @@ def _uvm_original_alias_expected_shadow_cpu_bytes(
                 f"Unknown immutable CPU shadow certificate: {certificate!r}"
             )
 
-    coverage = [
-        (int(base), int(length))
-        for base, length in (*shadow_ranges, *tuple(additional_cpu_ranges))
-        if int(length) > 0
-    ]
-    coverage.sort()
-    merged_coverage: list[tuple[int, int]] = []
-    for base, length in coverage:
-        end = base + length
-        if not merged_coverage:
-            merged_coverage.append((base, length))
-            continue
-        previous_base, previous_length = merged_coverage[-1]
-        previous_end = previous_base + previous_length
-        if base > previous_end:
-            merged_coverage.append((base, length))
-        else:
-            merged_coverage[-1] = (
-                previous_base,
-                max(previous_end, end) - previous_base,
-            )
-
-    overlap_bytes = 0
-    for raw_base, raw_length in ranges:
-        base = int(raw_base)
-        end = base + int(raw_length)
-        for covered_base, covered_length in merged_coverage:
-            covered_end = covered_base + covered_length
-            overlap_bytes += max(
-                0,
-                min(end, covered_end) - max(base, covered_base),
-            )
-    return overlap_bytes
+    coverage = _uvm_original_alias_merge_ranges(
+        itertools.chain(shadow_ranges, additional_cpu_ranges)
+    )
+    return sum(size for _, size in _uvm_original_alias_overlaps(ranges, coverage))
 
 
 def _uvm_original_alias_subtract_ranges(
@@ -3025,29 +3058,10 @@ def _uvm_original_alias_subtract_ranges(
     excluded_ranges: Iterable[tuple[int, int]],
 ) -> tuple[tuple[int, int], ...]:
     """Return ``ranges`` minus a normalized union of excluded byte ranges."""
-    excluded = sorted(
-        (int(base), int(length))
-        for base, length in excluded_ranges
-        if int(length) > 0
+    merged_excluded = _uvm_original_alias_merge_ranges(
+        excluded_ranges, validate_as="Excluded"
     )
-    merged_excluded: list[tuple[int, int]] = []
-    for base, length in excluded:
-        end = base + length
-        if base <= 0 or end <= base:
-            raise ValueError("Excluded UVM range has invalid geometry")
-        if not merged_excluded:
-            merged_excluded.append((base, length))
-            continue
-        previous_base, previous_length = merged_excluded[-1]
-        previous_end = previous_base + previous_length
-        if base > previous_end:
-            merged_excluded.append((base, length))
-            continue
-        merged_excluded[-1] = (
-            previous_base,
-            max(previous_end, end) - previous_base,
-        )
-
+    ends = [base + size for base, size in merged_excluded]
     result: list[tuple[int, int]] = []
     for raw_base, raw_length in ranges:
         base = int(raw_base)
@@ -3056,10 +3070,9 @@ def _uvm_original_alias_subtract_ranges(
         if base <= 0 or length <= 0 or end <= base:
             raise ValueError("Source UVM range has invalid geometry")
         cursor = base
-        for excluded_base, excluded_length in merged_excluded:
-            excluded_end = excluded_base + excluded_length
-            if excluded_end <= cursor:
-                continue
+        for index in range(bisect_right(ends, base), len(merged_excluded)):
+            excluded_base = merged_excluded[index][0]
+            excluded_end = ends[index]
             if excluded_base >= end:
                 break
             if excluded_base > cursor:
@@ -3077,66 +3090,9 @@ def _uvm_original_alias_intersect_ranges(
     coverage_ranges: Iterable[tuple[int, int]],
 ) -> tuple[tuple[int, int], ...]:
     """Clip source ranges to the normalized union of valid coverage."""
-    coverage = sorted(
-        (int(base), int(length))
-        for base, length in coverage_ranges
-        if int(length) > 0
-    )
-    merged_coverage: list[tuple[int, int]] = []
-    for base, length in coverage:
-        end = base + length
-        if base <= 0 or end <= base:
-            raise ValueError("Coverage UVM range has invalid geometry")
-        if not merged_coverage:
-            merged_coverage.append((base, length))
-            continue
-        previous_base, previous_length = merged_coverage[-1]
-        previous_end = previous_base + previous_length
-        if base > previous_end:
-            merged_coverage.append((base, length))
-        else:
-            merged_coverage[-1] = (
-                previous_base,
-                max(previous_end, end) - previous_base,
-            )
-
-    intersections: list[tuple[int, int]] = []
-    for raw_base, raw_length in ranges:
-        base = int(raw_base)
-        length = int(raw_length)
-        end = base + length
-        if base <= 0 or length <= 0 or end <= base:
-            raise ValueError("Source UVM range has invalid geometry")
-        for covered_base, covered_length in merged_coverage:
-            covered_end = covered_base + covered_length
-            if covered_end <= base:
-                continue
-            if covered_base >= end:
-                break
-            overlap_base = max(base, covered_base)
-            overlap_end = min(end, covered_end)
-            if overlap_end > overlap_base:
-                intersections.append(
-                    (overlap_base, overlap_end - overlap_base)
-                )
-
-    intersections.sort()
-    merged: list[tuple[int, int]] = []
-    for base, length in intersections:
-        end = base + length
-        if not merged:
-            merged.append((base, length))
-            continue
-        previous_base, previous_length = merged[-1]
-        previous_end = previous_base + previous_length
-        if base > previous_end:
-            merged.append((base, length))
-        else:
-            merged[-1] = (
-                previous_base,
-                max(previous_end, end) - previous_base,
-            )
-    return tuple(merged)
+    coverage = _uvm_original_alias_merge_ranges(coverage_ranges, validate_as="Coverage")
+    intersections = _uvm_original_alias_overlaps(ranges, coverage, validate_source=True)
+    return tuple(_uvm_original_alias_merge_ranges(intersections))
 
 
 def _prepare_uvm_original_alias_plan_class_immutable_shadows(
@@ -6521,6 +6477,7 @@ def _uvm_original_alias_stabilize_plan_slots(
             stabilized[full_name] = tuple(raw_target)
             continue
 
+        old_set = set(old_ids)
         target_set = set(target_ids)
         assigned: list[int | None] = [None] * len(target_ids)
         used: set[int] = set()
@@ -6544,7 +6501,7 @@ def _uvm_original_alias_stabilize_plan_slots(
             old_expert = old_ids[slot_index] if slot_index < len(old_ids) else None
             if old_expert != expert_id:
                 changed_slot_count += 1
-                if expert_id in set(old_ids):
+                if expert_id in old_set:
                     relocated_slot_count += 1
         stride = int(raw_target[1])
         consumer_base = int(binding.consumer.data_ptr())
@@ -9323,41 +9280,9 @@ def transition_cpu_offload_uvm_original_va_to_remote(
         if end <= base:
             raise ValueError("Runtime remote expert range overflowed")
         normalized_runtime_remote_ranges.append((base, length))
-    normalized_runtime_remote_ranges.sort()
-    merged_runtime_remote_ranges: list[tuple[int, int]] = []
-    for base, length in normalized_runtime_remote_ranges:
-        end = base + length
-        if not merged_runtime_remote_ranges:
-            merged_runtime_remote_ranges.append((base, length))
-            continue
-        previous_base, previous_length = merged_runtime_remote_ranges[-1]
-        previous_end = previous_base + previous_length
-        if base > previous_end:
-            merged_runtime_remote_ranges.append((base, length))
-            continue
-        merged_runtime_remote_ranges[-1] = (
-            previous_base,
-            max(previous_end, end) - previous_base,
-        )
-
-    def runtime_remote_overlap_bytes(
-        ranges: Iterable[tuple[int, int]],
-    ) -> int:
-        overlap_bytes = 0
-        for raw_base, raw_length in ranges:
-            base = int(raw_base)
-            end = base + int(raw_length)
-            for remote_base, remote_length in merged_runtime_remote_ranges:
-                remote_end = remote_base + remote_length
-                if remote_end <= base:
-                    continue
-                if remote_base >= end:
-                    break
-                overlap_bytes += max(
-                    0,
-                    min(end, remote_end) - max(base, remote_base),
-                )
-        return overlap_bytes
+    merged_runtime_remote_ranges = _uvm_original_alias_merge_ranges(
+        normalized_runtime_remote_ranges
+    )
 
     with _CPU_OFFLOAD_UVM_STATIC_ALIAS_LOCK:
         pre_state = _CPU_OFFLOAD_UVM_STATIC_ALIAS_STATE
@@ -9592,8 +9517,11 @@ def transition_cpu_offload_uvm_original_va_to_remote(
                 hot_requested_bytes = sum(
                     length for _, length in hot_ranges
                 )
-                hot_runtime_remote_bytes = runtime_remote_overlap_bytes(
-                    hot_ranges
+                hot_runtime_remote_bytes = sum(
+                    size
+                    for _, size in _uvm_original_alias_overlaps(
+                        hot_ranges, merged_runtime_remote_ranges
+                    )
                 )
                 hot_expected_gpu_bytes = (
                     hot_requested_bytes - hot_runtime_remote_bytes
@@ -12222,7 +12150,8 @@ def maybe_offload_to_cpu(
             global _CPU_OFFLOAD_UVM_CAPTURE_ACTUAL_H2D_BYTES
             nonlocal copy_forward_index
             module.forward = original_forward
-            copy_forward_index += 1
+            if copy_trace:
+                copy_forward_index += 1
             graph_forward_call_index: int | None = None
             graph_capture_active: bool | None = None
             graph_capture_phase = False
@@ -12243,16 +12172,15 @@ def maybe_offload_to_cpu(
                     )
                 if graph_static_alias:
                     _CPU_OFFLOAD_GRAPH_STATIC_ALIAS_FORWARD_CALLS += 1
-                    graph_forward_call_index = int(
-                        _CPU_OFFLOAD_GRAPH_STATIC_ALIAS_FORWARD_CALLS
-                    )
-                    graph_capture_active = bool(
-                        torch.cuda.is_current_stream_capturing()
-                    )
-                    graph_capture_phase = bool(
-                        _CPU_OFFLOAD_GRAPH_STATIC_ALIAS_CAPTURE_PHASE
-                    )
-                    stream_id = int(torch.cuda.current_stream(device).cuda_stream)
+                    graph_capture_phase = _CPU_OFFLOAD_GRAPH_STATIC_ALIAS_CAPTURE_PHASE
+                    if copy_trace or (uvm_original_graph_alias and graph_capture_phase):
+                        graph_capture_active = torch.cuda.is_current_stream_capturing()
+                    if copy_trace:
+                        graph_forward_call_index = (
+                            _CPU_OFFLOAD_GRAPH_STATIC_ALIAS_FORWARD_CALLS
+                        )
+                        # _validate_copy_exact_context just checked the current stream.
+                        stream_id = _CPU_OFFLOAD_OWNER_STREAM_ID
 
                 if uvm_original_graph_alias:
                     lifecycle_state = _CPU_OFFLOAD_UVM_STATIC_ALIAS_STATE
@@ -12291,13 +12219,9 @@ def maybe_offload_to_cpu(
                                 "pinned host source for "
                                 f"{binding.full_parameter_name!r}"
                             )
-                    # A request-boundary plan rebuild mutates these long-lived
-                    # binding objects in place.  Do not freeze the selected
-                    # byte count in the module closure created at model load.
-                    copy_bytes = sum(
-                        int(binding.requested_bytes)
-                        for binding in uvm_original_bindings
-                    )
+                        if copy_trace:
+                            # A plan rebuild may change the active slice in place.
+                            copy_bytes += int(binding.requested_bytes)
                     copy_tensor_count = len(uvm_original_bindings)
                 else:
                     state_items = list(module.state_dict().items())
@@ -12347,7 +12271,8 @@ def maybe_offload_to_cpu(
                     end_event = torch.cuda.Event(enable_timing=True)
                     start_event.record(torch.cuda.current_stream(device))
 
-                copy_submit_start_ns = time.perf_counter_ns()
+                if copy_trace:
+                    copy_submit_start_ns = time.perf_counter_ns()
                 if uvm_original_graph_alias:
                     if lifecycle_state == "sealed":
                         for binding in uvm_original_bindings:
@@ -12356,10 +12281,11 @@ def maybe_offload_to_cpu(
                                 _uvm_original_alias_binding_source_view(binding),
                                 non_blocking=True,
                             )
-                            graph_static_alias_actual_h2d_bytes += int(
-                                binding.requested_bytes
-                            )
-                            graph_static_alias_actual_h2d_tensor_count += 1
+                            if copy_trace or graph_capture_active:
+                                graph_static_alias_actual_h2d_bytes += int(
+                                    binding.requested_bytes
+                                )
+                                graph_static_alias_actual_h2d_tensor_count += 1
                 elif graph_static_alias:
                     device_state = {}
                     for key, value in state_items:
@@ -12397,7 +12323,10 @@ def maybe_offload_to_cpu(
                         key: value.to(device, non_blocking=True)
                         for key, value in state_items
                     }
-                copy_submit_us = (time.perf_counter_ns() - copy_submit_start_ns) / 1e3
+                if copy_trace:
+                    copy_submit_us = (
+                        time.perf_counter_ns() - copy_submit_start_ns
+                    ) / 1e3
 
                 if copy_sync:
                     assert start_event is not None and end_event is not None

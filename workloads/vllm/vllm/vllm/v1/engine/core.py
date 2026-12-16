@@ -653,13 +653,16 @@ class EngineCore:
                 snapshot = dict(snapshot)
                 active_ids = snapshot.get("active_block_ids")
                 if isinstance(active_ids, list):
-                    normalized_active_ids = [
-                        int(block_id)
-                        for block_id in active_ids
-                        if int(block_id) > 0
-                    ]
-                    max_active = max(normalized_active_ids, default=0)
                     snapshot.setdefault("active_block_ids_known", True)
+                    # BlockPool already computed the tail proof in this snapshot.
+                    # Only reconstruct missing fields for older pool providers.
+                    if (
+                        "max_active_block_id" in snapshot
+                        and "tail_free_start_block_id" in snapshot
+                        and "tail_free_block_count" in snapshot
+                    ):
+                        return snapshot
+                    max_active = max(0, max(map(int, active_ids), default=0))
                     snapshot.setdefault("max_active_block_id", max_active)
                     snapshot.setdefault(
                         "tail_free_start_block_id",

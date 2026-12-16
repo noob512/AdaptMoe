@@ -61,6 +61,26 @@ class ExpertRecord:
         return self.layer_id, self.global_expert_id
 
 
+def coalesce_kv_block_ids(
+    block_ids: Iterable[int], *, include_null: bool = False
+) -> list[tuple[int, int]]:
+    """Return sorted, disjoint inclusive runs of KV block IDs."""
+    first_valid = 0 if include_null else 1
+    ids = iter(sorted({value for value in map(int, block_ids) if value >= first_valid}))
+    first = next(ids, None)
+    if first is None:
+        return []
+    previous = first
+    runs: list[tuple[int, int]] = []
+    for block_id in ids:
+        if block_id != previous + 1:
+            runs.append((first, previous))
+            first = block_id
+        previous = block_id
+    runs.append((first, previous))
+    return runs
+
+
 @dataclass(frozen=True)
 class PhysicalKVSpan:
     """Application-only mapping from block coordinates to a VA span."""
@@ -85,22 +105,19 @@ class PhysicalKVSpan:
             raise ValueError("max_block_id must be non-negative")
 
     def ranges_for_blocks(self, block_ids: Iterable[int]) -> list[tuple[int, int]]:
-        ids = sorted({int(block_id) for block_id in block_ids})
-        # Block 0 is the permanently reserved null block. Runtime pool resizing
-        # never requests it, but initialization-time convergence must be able
-        # to rematerialize it after memory pressure evicts its physical page.
-        ids = [block_id for block_id in ids if 0 <= block_id <= self.max_block_id]
-        if not ids:
-            return []
-        ranges: list[tuple[int, int]] = []
-        first = previous = ids[0]
-        for block_id in ids[1:]:
-            if block_id == previous + 1:
-                previous = block_id
-                continue
-            ranges.append(self._range(first, previous))
-            first = previous = block_id
-        ranges.append(self._range(first, previous))
+        # Initialization may rematerialize the null block after eviction.
+        runs = coalesce_kv_block_ids(block_ids, include_null=True)
+        return self.ranges_for_block_runs(runs)
+
+    def ranges_for_block_runs(
+        self, runs: Iterable[tuple[int, int]]
+    ) -> list[tuple[int, int]]:
+        """Clip coalesced ID runs to this span before mapping to addresses."""
+        ranges = []
+        for first, last in runs:
+            if first > self.max_block_id:
+                break
+            ranges.append(self._range(first, min(last, self.max_block_id)))
         return ranges
 
     def _range(self, first_block: int, last_block: int) -> tuple[int, int]:

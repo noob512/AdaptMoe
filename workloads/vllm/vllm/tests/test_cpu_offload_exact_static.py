@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 from collections.abc import Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -422,6 +423,7 @@ def test_manifest_records_exact_static_bank_fields(
     forward = next(
         record for record in records if record["event"] == "cpu_offload_copy_forward"
     )
+    assert forward["copy_submit_us"] >= 0
     for record in (parameter, forward):
         assert record["copy_exact_names"] is True
         assert record["copy_static_bank"] is True
@@ -2429,6 +2431,136 @@ def test_uvm_token_threshold_runtime_requires_eager_and_park_resume(
         offload_utils.validate_cpu_offload_graph_static_alias_runtime(eager)
 
 
+@pytest.mark.parametrize("state", ["sealed", "remote_parked", "remote", "poisoned"])
+def test_uvm_runtime_state_avoids_model_and_history_scans(monkeypatch, state):
+    monkeypatch.setattr(offload_utils, "_CPU_OFFLOAD_UVM_STATIC_ALIAS_STATE", state)
+    monkeypatch.setattr(
+        offload_utils, "_CPU_OFFLOAD_GRAPH_STATIC_ALIAS_BACKING_BYTES", 8192
+    )
+    full = offload_utils.get_cpu_offload_graph_static_alias_diagnostics()
+    # None would break any iteration, sorting or len() on these collections.
+    for name in (
+        "_CPU_OFFLOAD_UVM_STATIC_ALIAS_BINDINGS",
+        "_CPU_OFFLOAD_UVM_STATIC_ALIAS_ARENAS",
+        "_CPU_OFFLOAD_UVM_PLAN_CLASS_INSTRUCTIONS",
+        "_CPU_OFFLOAD_UVM_PHASE_TRANSITION_HISTORY",
+        "_CPU_OFFLOAD_UVM_REMOTE_MAP_HISTORY",
+    ):
+        monkeypatch.setattr(offload_utils, name, None)
+    runtime = offload_utils.get_cpu_offload_uvm_original_va_runtime_state()
+    assert runtime == {key: full[key] for key in runtime}
+    assert runtime["active_driver_backing_bytes"] == (
+        8192 if state in ("sealed", "remote_parked") else 0
+    )
+
+
+def test_uvm_range_operations_against_byte_sets(monkeypatch):
+    monkeypatch.setattr(
+        offload_utils, "_CPU_OFFLOAD_UVM_PLAN_CLASS_SHADOW_RESULT", None
+    )
+    rng = random.Random(42)
+
+    def addresses(spans):
+        return {i for start, size in spans for i in range(start, start + size)}
+
+    def make_ranges():
+        return [
+            (rng.randrange(1, 100), rng.randrange(1, 12))
+            for _ in range(rng.randrange(18))
+        ]
+
+    for _ in range(200):
+        source, coverage = make_ranges(), make_ranges()
+        covered = addresses(coverage)
+        # Byte counts and subtraction honor repeated source queries. The
+        # intersection API instead emits a coalesced, sorted union.
+        expected = sum(len(addresses([span]) & covered) for span in source)
+        assert (
+            offload_utils._uvm_original_alias_expected_shadow_cpu_bytes(
+                iter(source), additional_cpu_ranges=iter(coverage)
+            )
+            == expected
+        )
+        difference = offload_utils._uvm_original_alias_subtract_ranges(source, coverage)
+        assert addresses(difference) == addresses(source) - covered
+        assert (
+            sum(size for _, size in difference)
+            == sum(size for _, size in source) - expected
+        )
+        common = offload_utils._uvm_original_alias_intersect_ranges(source, coverage)
+        assert addresses(common) == addresses(source) & covered
+        assert all(a + n < b for (a, n), (b, _) in zip(common, common[1:]))
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        offload_utils._uvm_original_alias_intersect_ranges,
+        offload_utils._uvm_original_alias_subtract_ranges,
+    ],
+)
+def test_uvm_range_operations_validate_geometry(operation):
+    with pytest.raises(ValueError, match="Source UVM range"):
+        operation([(1, 0)], [])
+    with pytest.raises(ValueError, match="invalid geometry"):
+        operation([], [(0, 1)])
+
+
+def test_uvm_copy_views_follow_plan_and_source_replacement():
+    upload = torch.empty(4, 3)
+    binding = SimpleNamespace(
+        expert_ids=(8, 4, 2, 1),
+        source=torch.ones_like(upload),
+        arena=SimpleNamespace(upload=upload),
+    )
+    source_view = offload_utils._uvm_original_alias_binding_source_view
+    upload_view = offload_utils._uvm_original_alias_binding_upload_view
+    assert source_view(binding) is binding.source
+    assert upload_view(binding) is upload
+    binding.expert_ids = (4, 1)
+    binding.source = torch.full_like(upload, 5)
+    upload.zero_()
+    upload_view(binding).copy_(source_view(binding))
+    assert torch.equal(upload[:2], binding.source[:2])
+    assert torch.count_nonzero(upload[2:]) == 0
+    binding.expert_ids = (8, 4, 2, 1)
+    assert upload_view(binding) is upload
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("active", [2, 4])
+def test_uvm_copy_views_cuda_graph_replay(active):
+    # Exercise actual pinned H2D capture without installing the custom driver.
+    upload = torch.zeros((4, 1024), device="cuda")
+    source = torch.ones_like(upload, device="cpu", pin_memory=True)
+    binding = SimpleNamespace(
+        expert_ids=tuple(range(active)),
+        source=source,
+        arena=SimpleNamespace(upload=upload),
+    )
+
+    def copy():
+        offload_utils._uvm_original_alias_binding_upload_view(binding).copy_(
+            offload_utils._uvm_original_alias_binding_source_view(binding),
+            non_blocking=True,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        copy()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        copy()
+    for value in (2, 3):
+        source.fill_(value)
+        graph.replay()
+        result = upload.cpu()
+        assert torch.equal(result[:active], source[:active])
+        assert torch.count_nonzero(result[active:]) == 0
+
+
 def test_uvm_original_fast_forward_copies_prefill_then_reads_remote(
     monkeypatch: pytest.MonkeyPatch,
     fake_cuda,
@@ -2550,13 +2682,25 @@ def test_uvm_original_fast_forward_copies_prefill_then_reads_remote(
     assert offload_utils._CPU_OFFLOAD_UVM_CAPTURE_FORWARD_COUNT == 2
     assert offload_utils._CPU_OFFLOAD_UVM_CAPTURE_ACTUAL_H2D_BYTES == 16
 
+    with monkeypatch.context() as eager:
+        eager.setattr(
+            offload_utils, "_CPU_OFFLOAD_GRAPH_STATIC_ALIAS_CAPTURE_PHASE", False
+        )
+        eager.setattr(
+            offload_utils.torch.cuda, "is_current_stream_capturing", forbidden
+        )
+        eager.setattr(offload_utils, "time", SimpleNamespace(perf_counter_ns=forbidden))
+        module.forward("decode")
+    assert offload_utils._CPU_OFFLOAD_UVM_CAPTURE_FORWARD_COUNT == 2
+    assert offload_utils._CPU_OFFLOAD_UVM_CAPTURE_ACTUAL_H2D_BYTES == 16
+
     module._parameters["weight"].data = _FakeTensor(pointer=0x800000)
     monkeypatch.setattr(offload_utils, "_CPU_OFFLOAD_UVM_STATIC_ALIAS_STATE", "sealed")
     monkeypatch.setattr(offload_utils, "_CPU_OFFLOAD_UVM_REMOTE_MAP_ACTIVE", False)
     with pytest.raises(RuntimeError, match="changed device or VA"):
         module.forward("stale")
     assert upload.copy_calls == [(source, True)]
-    assert len(direct_calls) == 2
+    assert len(direct_calls) == 3
 
 
 def test_uvm_dual_topology_runtime_requires_full_separate(

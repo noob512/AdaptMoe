@@ -45,6 +45,21 @@ class Packed(ct.Structure):
     ]
 
 
+# UVM_PACK_PROFILE_V1 occupies the otherwise unused inner request mask.
+_PROFILE_FIELDS = (
+    "version lock_ns bitmap_ns permute_ns resolve_ns tracker_ns pte_build_ns "
+    "push_submit_ns push_wait_ns metadata_ns commit_ns stats_ns pushes waits "
+    "tlb_all tlb_va va_blocks pte_runs va_runs tracker_calls gpu_control_ns "
+    "gpu_tlb_ns gpu_tlb_count"
+).split()
+
+
+def unpack_profile(request):
+    if request.mask[0] != 1:
+        raise RuntimeError("unsupported UVM ownership profile version")
+    return dict(zip(_PROFILE_FIELDS, request.mask[: len(_PROFILE_FIELDS)], strict=True))
+
+
 class RolledBack(RuntimeError):
     pass
 
@@ -58,7 +73,7 @@ class Pack:
         self.sid, self.n, self.gen, self.mask = sid, n, 0, 0
         self.send(PREPARE)
 
-    def send(self, op, mask=0):
+    def send(self, op, mask=0, *, profile=False):
         if mask < 0 or mask >> self.n:
             raise ValueError("invalid pages")
         p = Packed()
@@ -68,7 +83,7 @@ class Pack:
         r.session = self.sid
         r.generation = self.gen
         r.operation = op
-        r.flags = 1  # UVM_OWNERSHIP_QUIESCED
+        r.flags = 1 | (4 if profile else 0)  # QUIESCED, optional PACK_PROFILE
         r.old = int(bool(self.mask))
         r.new = 1 - r.old
         ct.memmove(p.mask, mask.to_bytes(LIMIT // 8, "little"), LIMIT // 8)
@@ -114,6 +129,7 @@ class Pack:
             "driver_ms": r.wall_ns / 1e6,
             "batches": r.batches,
             "gen": self.gen,
+            **({"profile": unpack_profile(r)} if profile else {}),
         }
 
 

@@ -19,6 +19,7 @@ than every design statement in the manuscript, define the current interface.
 
 ## Start here
 
+- [AdaptMoE V2 共享显存技术文档](docs/adaptmoe-V2.md) — opt-in KV and expert page sharing, integration, ownership transitions, and diagnostics
 - [Project guide: paper-to-code map, controllers, limitations](docs/ADAPTMOE_PROJECT_GUIDE.md)
 - [Build, tests, and reproducible mixed-scheduling comparison](docs/REPRODUCING_ADAPTMOE.md)
 - [Mixed-scheduling experiment entry point](experiments/adaptmoe_token_threshold_sharegpt_compare/README.md)
@@ -27,6 +28,11 @@ than every design statement in the manuscript, define the current interface.
 - [Paper source and figure reproduction](my_paper/README.md)
 
 ## Execution modes
+
+The optional V2 runtime supports single-GPU, synchronous Eager execution
+on DeepSeek-V2-Lite-Chat BF16. It transfers 64 KiB pages between the KV cache
+and experts at caller-selected scheduler boundaries. The modes below use
+the existing plan-class controller.
 
 | Mode | Mixed prefill/decode steps | CUDA Graph | Capacity adjustment |
 |---|---|---|---|

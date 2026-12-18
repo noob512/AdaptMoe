@@ -1739,9 +1739,40 @@ typedef struct
 // VA order takes the i-th 64 KiB leaf of the contiguous consumer range.
 #define UVM_PACK_PHYSICAL_OWNERSHIP UVM_IOCTL_BASE(106)
 #define UVM_PACK_MAX_PAGES 81920U
+// Opt-in ioctl 106 only. Input request.pages must still be zero. MOVE
+// returns stage costs and work counts. QUERY also runs a separate GPU
+// timestamp probe after the audit. The outer ownership mask is unchanged.
+#define UVM_PACK_PROFILE 4U
 typedef struct
 {
-    UVM_TRANSFER_PHYSICAL_OWNERSHIP_PARAMS request; // pages unused, zero on input
+    NvU64 version NV_ALIGN_BYTES(8);
+    NvU64 lock_ns;
+    NvU64 bitmap_ns;
+    NvU64 permute_ns;
+    NvU64 resolve_ns;       // excludes tracker_ns
+    NvU64 tracker_ns;
+    NvU64 pte_build_ns;
+    NvU64 push_submit_ns;
+    NvU64 push_wait_ns;
+    NvU64 metadata_ns;
+    NvU64 commit_ns;
+    NvU64 stats_ns;
+    NvU64 pushes;           // PTE work only, including rollback
+    NvU64 waits;
+    NvU64 tlb_all;
+    NvU64 tlb_va;           // HAL per-VA calls
+    NvU64 va_blocks;        // distinct across both sides of MOVE
+    NvU64 pte_runs;         // consecutive entries within each VA block
+    NvU64 va_runs;
+    NvU64 tracker_calls;
+    NvU64 gpu_control_ns;   // QUERY, timestamp pair with matching fences
+    NvU64 gpu_tlb_ns;       // QUERY, same plus gpu_tlb_count invalidations
+    NvU64 gpu_tlb_count;
+} UVM_PACK_PROFILE_V1;
+
+typedef struct
+{
+    UVM_TRANSFER_PHYSICAL_OWNERSHIP_PARAMS request; // pages zero on input, optional profile on output
     NvU64 pages[UVM_PACK_MAX_PAGES / 64] NV_ALIGN_BYTES(8);
     NV_STATUS rmStatus;
 } UVM_PACK_PHYSICAL_OWNERSHIP_PARAMS;

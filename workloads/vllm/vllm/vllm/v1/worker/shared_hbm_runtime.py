@@ -217,7 +217,8 @@ class SharedHBMRuntime(ExitStack):
 
     def resize(self, pool, target):
         start = perf_counter_ns()
-        torch.cuda.synchronize()
+        # The scheduler excludes launches through publication. Pack.send
+        # drains device 0 under the session lock just before each MOVE.
         if pool.num_gpu_blocks != K4 + 1 or target != (K4 if self.small else K1):
             raise ValueError("unexpected pool or transition")
         live = [b.block_id for b in pool.blocks if b.ref_cnt]
@@ -238,19 +239,26 @@ class SharedHBMRuntime(ExitStack):
             try:
                 if plan.pages:
                     data.update(self.owner.send(MOVE, plan.pages))
+                else:
+                    torch.cuda.synchronize(0)
             except RolledBack:
                 # No consumer wrote data. Restore queue access only after
                 # confirming the old hardware mappings.
                 self.owner.send(QUERY)
                 pool.publish_shared_hbm()
                 raise
+            cached = plan.experts in self.cache
             self.setup(plan.experts)
+            if not cached:
+                # Only first use builds fresh device address tables.
+                torch.cuda.synchronize(0)
         else:
-            self.setup(0)
             if self.owner.mask:
                 data.update(self.owner.send(MOVE, self.owner.mask))
+            else:
+                torch.cuda.synchronize(0)
+            self.setup(0)
             pool.publish_shared_hbm()
-        torch.cuda.synchronize()
         self.small = not self.small
         data["transaction_ms"] = (perf_counter_ns() - start) / 1e6
         assert pool.get_num_free_blocks() + len(live) == target

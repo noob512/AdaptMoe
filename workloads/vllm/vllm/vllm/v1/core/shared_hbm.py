@@ -5,7 +5,6 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from itertools import groupby
 
 
 @dataclass(frozen=True)
@@ -40,30 +39,43 @@ def plan_reclaim(
         raise ValueError("invalid KV target or arena")
     if pool.offline_block_queue.num_free_blocks:
         raise RuntimeError("expand before replanning")
-    count = pool.num_gpu_blocks - 1 - target
-    free = (
-        b.block_id
-        for b in pool.blocks
-        if not b.is_null and b.ref_cnt == 0 and b.free_queue_kind in ("gpu", "backup")
-    )
-    runs = [
-        list(g) for _, g in groupby(enumerate(free), lambda item: item[1] - item[0])
-    ]
-    runs.sort(key=lambda run: (len(run), run[-1][1]), reverse=True)
-    retire = set()
-    for run in runs:
-        if len(retire) == count:
+    # Keep runs as (length, exclusive end), preserving the original
+    # longest-first, higher-ID-first tie break without a tuple per free ID.
+    remaining = pool.num_gpu_blocks - 1 - target
+    runs = []
+    length = 0
+    for block in pool.blocks:
+        if (
+            not block.is_null
+            and not block.ref_cnt
+            and block.free_queue_kind in ("gpu", "backup")
+        ):
+            length += 1
+        elif length:
+            runs.append((length, block.block_id))
+            length = 0
+    if length:
+        runs.append((length, pool.num_gpu_blocks))
+    runs.sort(reverse=True)
+
+    # A whole page is safe iff it lies inside a retired run or the
+    # unused tail. Join a retired suffix to the tail before rounding.
+    tail = (pool.num_gpu_blocks * block_bytes + page_bytes - 1) // page_bytes
+    safe = (1 << layer_pages) - (1 << tail)
+    retired = []
+    for length, end in runs:
+        if not remaining:
             break
-        retire.update(i for _, i in run[-(count - len(retire)) :])
-    if len(retire) != count:
+        take = min(length, remaining)
+        start = end - take
+        retired.extend(range(start, end))
+        remaining -= take
+        lo = (start * block_bytes + page_bytes - 1) // page_bytes
+        hi = layer_pages if end == pool.num_gpu_blocks else end * block_bytes // page_bytes
+        if hi > lo:
+            safe |= (1 << hi) - (1 << lo)
+    if remaining:
         raise BufferError("live requests exceed target")
-    safe = (1 << layer_pages) - 1
-    for i in range(pool.num_gpu_blocks):
-        if i in retire:
-            continue
-        start = i * block_bytes // page_bytes
-        end = ((i + 1) * block_bytes + page_bytes - 1) // page_bytes
-        safe &= ~(((1 << (end - start)) - 1) << start)
     available = safe.bit_count() * layers
     experts = min(max_restore, available // expert_pages)
     # Select complete experts across the global pool, including layer slack.
@@ -80,7 +92,7 @@ def plan_reclaim(
             else:
                 hi = mid
         mask = (mask >> lo) << lo
-    return Reclaim(frozenset(retire), mask, experts, available)
+    return Reclaim(frozenset(retired), mask, experts, available)
 
 
 # Local to the initializing synchronous engine. Never overrides other engines.

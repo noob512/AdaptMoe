@@ -605,30 +605,76 @@ class BlockPool:
             raise RuntimeError("shared HBM requires an exclusive capacity controller")
         if self._shared_offline or self.offline_block_queue.num_free_blocks:
             raise RuntimeError("KV pool already partitioned")
-        if any(i <= 0 or i >= self.num_gpu_blocks for i in offline):
+        offline = frozenset(offline)
+        ids = sorted(offline)
+        if ids and (ids[0] <= 0 or ids[-1] >= self.num_gpu_blocks):
             raise ValueError("invalid shared KV ID")
-        blocks = [self.blocks[i] for i in sorted(offline)]
-        if any(b.ref_cnt or b.free_queue_kind not in ("gpu", "backup")
-               or b.is_null for b in blocks):
-            raise BufferError("shared KV plan became stale")
+        blocks = [self.blocks[i] for i in ids]
+        backup = 0
+        cached = []
         for b in blocks:
-            if b.block_hash is not None and not self._maybe_evict_cached_block(b):
+            if (
+                b.ref_cnt or b.is_null or b.free_queue_kind not in ("gpu", "backup")
+                or b.prev_free_block is None or b.next_free_block is None
+            ):
+                raise BufferError("shared KV plan became stale")
+            if b.free_queue_kind == "backup":
+                backup += 1
+            if b.block_hash is not None:
+                cached.append(b)
+        for b in cached:
+            if not self._maybe_evict_cached_block(b):
                 raise RuntimeError("missing prefix-cache entry")
+
+        # All inputs have been validated. Unlink and append in a single
+        # pass, leaving the LRU order of both source queues untouched.
+        dest = self.offline_block_queue
+        last = dest.fake_free_list_head
         for b in blocks:
-            self._remove_from_current_free_queue(b)
+            prev, nxt = b.prev_free_block, b.next_free_block
+            assert prev is not None and nxt is not None
+            prev.next_free_block = nxt
+            nxt.prev_free_block = prev
+            last.next_free_block = b
+            b.prev_free_block = last
             b.free_queue_kind = "offline"
-        self.offline_block_queue.append_n(blocks)
-        self._shared_offline = frozenset(offline)
+            last = b
+        last.next_free_block = dest.fake_free_list_tail
+        dest.fake_free_list_tail.prev_free_block = last
+        dest.num_free_blocks = len(blocks)
+        self.free_block_queue.num_free_blocks -= len(blocks) - backup
+        self.backup_block_queue.num_free_blocks -= backup
+        self._shared_offline = offline
 
     def publish_shared_hbm(self) -> None:
         """Called only after all layers have regained KV access."""
-        blocks = [self.blocks[i] for i in sorted(self._shared_offline)]
-        if any(b.ref_cnt or b.free_queue_kind != "offline" for b in blocks):
-            raise RuntimeError("retired shared KV was reused")
-        for b in blocks:
-            self._remove_from_current_free_queue(b)
-            b.free_queue_kind = "gpu"
-        self.free_block_queue.prepend_n(blocks)
+        src = self.offline_block_queue
+        count = len(self._shared_offline)
+        if src.num_free_blocks != count:
+            raise RuntimeError("retired shared KV count changed")
+        if not count:
+            return
+        for i in self._shared_offline:
+            b = self.blocks[i]
+            if b.ref_cnt or b.free_queue_kind != "offline":
+                raise RuntimeError("retired shared KV was reused")
+        # The offline queue already has the publication order. Splice it
+        # before the GPU queue in constant time after validating all IDs.
+        head = self.free_block_queue.fake_free_list_head
+        first = src.fake_free_list_head.next_free_block
+        last = src.fake_free_list_tail.prev_free_block
+        after = head.next_free_block
+        assert first is not None and last is not None and after is not None
+        for i in self._shared_offline:
+            self.blocks[i].free_queue_kind = "gpu"
+        head.next_free_block = first
+        first.prev_free_block = head
+        last.next_free_block = after
+        after.prev_free_block = last
+        self.free_block_queue.num_free_blocks += count
+        src.fake_free_list_head.next_free_block = src.fake_free_list_tail
+        src.fake_free_list_tail.prev_free_block = src.fake_free_list_head
+        src.num_free_blocks = 0
         self._shared_offline = frozenset()
 
     def apply_uvm_dynamic_pool_target(

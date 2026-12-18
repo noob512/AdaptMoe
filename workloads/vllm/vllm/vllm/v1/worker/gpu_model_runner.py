@@ -9873,6 +9873,12 @@ class GPUModelRunner(
             dict[str, torch.Tensor]: A map between layer names to their
             corresponding memory buffer for KV cache.
         """
+        from vllm.v1.core.shared_hbm import allocator
+
+        shared = allocator.get()
+        if shared is not None:
+            return shared(self, kv_cache_config)
+
         kv_cache_raw_tensors: dict[str, torch.Tensor] = {}
         lazy_reserve = os.environ.get(
             "VLLM_UVM_KV_CACHE_LAZY_RESERVE",

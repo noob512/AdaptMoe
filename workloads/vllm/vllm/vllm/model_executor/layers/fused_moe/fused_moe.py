@@ -619,6 +619,7 @@ def fused_moe_kernel(
     use_int8_w8a16: tl.constexpr,
     per_channel_quant: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    expert_addresses=None,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -697,9 +698,14 @@ def fused_moe_kernel(
         offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
     )
 
+    if expert_addresses is not None:
+        expert_base = tl.load(expert_addresses + off_experts).to(
+            tl.pointer_type(tl.bfloat16)
+        )
+    else:
+        expert_base = b_ptr + off_experts * stride_be
     b_ptrs = (
-        b_ptr
-        + off_experts * stride_be
+        expert_base
         + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
     )
     if use_int8_w8a16:
@@ -817,6 +823,7 @@ def invoke_fused_moe_kernel(
     per_channel_quant: bool,
     block_shape: list[int] | None = None,
     B_bias: torch.Tensor | None = None,
+    expert_addresses: torch.Tensor | None = None,
 ) -> None:
     assert topk_weights is not None or not mul_routed_weight
     assert topk_weights is None or topk_weights.stride(1) == 1
@@ -992,6 +999,7 @@ def invoke_fused_moe_kernel(
             use_int8_w8a16=use_int8_w8a16,
             per_channel_quant=per_channel_quant,
             HAS_BIAS=HAS_BIAS,
+            expert_addresses=expert_addresses,
             BLOCK_SIZE_K=BLOCK_SIZE_K,
             **config,
         )
@@ -2011,7 +2019,16 @@ def fused_experts_impl(
     block_shape: list[int] | None = None,
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
+    shared_addresses: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
+    if shared_addresses is not None:
+        if (hidden_states.dtype != torch.bfloat16 or use_fp8_w8a8 or use_int8_w8a8
+                or use_int8_w8a16 or use_int4_w4a16 or ocp_mx_scheme is not None
+                or len(shared_addresses) != 2 or any(
+                    x.dtype != torch.int64 or x.shape != (w1.size(0),)
+                    or x.device != hidden_states.device or not x.is_contiguous()
+                    for x in shared_addresses)):
+            raise ValueError("invalid BF16 shared expert tables")
     # Check constraints.
     if use_int4_w4a16:
         assert hidden_states.size(1) // 2 == w1.size(2), "Hidden size mismatch"
@@ -2286,6 +2303,7 @@ def fused_experts_impl(
             per_channel_quant=per_channel_quant,
             block_shape=block_shape,
             B_bias=w1_bias,
+            expert_addresses=shared_addresses[0] if shared_addresses is not None else None,
         )
 
         # Activation function with multiplication
@@ -2342,6 +2360,7 @@ def fused_experts_impl(
             per_channel_quant=per_channel_quant,
             block_shape=block_shape,
             B_bias=w2_bias,
+            expert_addresses=shared_addresses[1] if shared_addresses is not None else None,
         )
 
         ops.moe_sum(

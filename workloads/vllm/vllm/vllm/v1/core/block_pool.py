@@ -174,6 +174,7 @@ class BlockPool:
         # them. The runtime policy controls its target size.
         self.backup_block_queue = FreeKVCacheBlockQueue([])
         self.offline_block_queue = FreeKVCacheBlockQueue([])
+        self._shared_offline: frozenset[int] = frozenset()
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
@@ -481,6 +482,8 @@ class BlockPool:
                     reason="prefix_cache_touch",
                 )
             for block in blocks_per_group:
+                if block.block_id in self._shared_offline:
+                    raise RuntimeError("cannot touch retired shared KV")
                 # ref_cnt=0 means this block is in the free list (i.e. eviction
                 # candidate), so remove it.
                 if block.ref_cnt == 0 and not block.is_null:
@@ -595,6 +598,39 @@ class BlockPool:
             )
         block.free_queue_kind = None
 
+    def isolate_shared_hbm(self, offline: frozenset[int]) -> None:
+        """Called between steps before ownership is transferred to experts."""
+        policy = self.uvm_kv_runtime_policy
+        if policy is not None and policy.dynamic_pool_active():
+            raise RuntimeError("shared HBM requires an exclusive capacity controller")
+        if self._shared_offline or self.offline_block_queue.num_free_blocks:
+            raise RuntimeError("KV pool already partitioned")
+        if any(i <= 0 or i >= self.num_gpu_blocks for i in offline):
+            raise ValueError("invalid shared KV ID")
+        blocks = [self.blocks[i] for i in sorted(offline)]
+        if any(b.ref_cnt or b.free_queue_kind not in ("gpu", "backup")
+               or b.is_null for b in blocks):
+            raise BufferError("shared KV plan became stale")
+        for b in blocks:
+            if b.block_hash is not None and not self._maybe_evict_cached_block(b):
+                raise RuntimeError("missing prefix-cache entry")
+        for b in blocks:
+            self._remove_from_current_free_queue(b)
+            b.free_queue_kind = "offline"
+        self.offline_block_queue.append_n(blocks)
+        self._shared_offline = frozenset(offline)
+
+    def publish_shared_hbm(self) -> None:
+        """Called only after all layers have regained KV access."""
+        blocks = [self.blocks[i] for i in sorted(self._shared_offline)]
+        if any(b.ref_cnt or b.free_queue_kind != "offline" for b in blocks):
+            raise RuntimeError("retired shared KV was reused")
+        for b in blocks:
+            self._remove_from_current_free_queue(b)
+            b.free_queue_kind = "gpu"
+        self.free_block_queue.prepend_n(blocks)
+        self._shared_offline = frozenset()
+
     def apply_uvm_dynamic_pool_target(
         self,
         target_blocks: int,
@@ -602,6 +638,8 @@ class BlockPool:
         old_target_blocks: int,
     ) -> dict[str, int]:
         """Move free block metadata between GPU and CPU-offline queues."""
+        if self._shared_offline:
+            raise RuntimeError("shared HBM owns the KV pool")
         target = min(max(int(target_blocks), 0), self.num_gpu_blocks - 1)
         old_target = min(
             max(int(old_target_blocks), 0), self.num_gpu_blocks - 1
@@ -798,7 +836,7 @@ class BlockPool:
                 self.uvm_kv_runtime_policy.get_effective_num_gpu_blocks(self)
             )
         else:
-            total_gpu_blocks = self.num_gpu_blocks - 1
+            total_gpu_blocks = self.num_gpu_blocks - 1 - len(self._shared_offline)
         if not total_gpu_blocks:
             return 0
         return 1.0 - (self.num_free_gpu_blocks / total_gpu_blocks)

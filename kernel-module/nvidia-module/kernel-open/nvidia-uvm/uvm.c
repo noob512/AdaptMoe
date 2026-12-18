@@ -43,6 +43,8 @@
 #include "uvm_test_file.h"
 #include "uvm_push.h"
 #include "uvm_mmu.h"
+#include "uvm_pte_batch.h"
+#include "uvm_tlb_batch.h"
 
 #include <linux/mutex.h>
 #include <linux/sort.h>
@@ -598,6 +600,7 @@ typedef struct
     // mode may perform one legacy PARK while this certificate is set; an
     // implicit recipe invalidation must never grant the same exception.
     NvBool dual_view_explicitly_discarded;
+    struct uvm_moe_ownership *ownership;
 } uvm_moe_static_alias_session_t;
 
 // Static aliases are logically independent of registered cmd96 plans, but
@@ -5727,6 +5730,7 @@ static void uvm_moe_static_alias_session_free_locked(uvm_moe_static_alias_sessio
     if (!session)
         return;
 
+    uvm_kvfree(session->ownership);
     uvm_kvfree(session->aliases);
     uvm_kvfree(session->rebind_aliases);
     uvm_kvfree(session->dual_view_block_starts);
@@ -15126,6 +15130,10 @@ static NV_STATUS uvm_api_moe_static_alias_map(UVM_MOE_STATIC_ALIAS_MAP_PARAMS *p
     }
     else {
         session = uvm_moe_static_alias_find_locked(va_space, params->session_id);
+        if (session && session->ownership) {
+            status = NV_ERR_IN_USE;
+            goto out;
+        }
         if (!session) {
             status = NV_ERR_OBJECT_NOT_FOUND;
             goto out;
@@ -15577,6 +15585,10 @@ static NV_STATUS uvm_api_moe_static_alias_seal(UVM_MOE_STATIC_ALIAS_SEAL_PARAMS 
 
     mutex_lock(&g_uvm_moe_slot_plan_lock);
     session = uvm_moe_static_alias_find_locked(va_space, params->session_id);
+    if (session && session->ownership) {
+        status = NV_ERR_IN_USE;
+        goto out_plan;
+    }
     if (!session) {
         status = NV_ERR_OBJECT_NOT_FOUND;
         goto out_plan;
@@ -16363,6 +16375,10 @@ static NV_STATUS uvm_api_moe_static_alias_park(
 
     mutex_lock(&g_uvm_moe_slot_plan_lock);
     session = uvm_moe_static_alias_find_locked(va_space, params->session_id);
+    if (session && session->ownership) {
+        status = NV_ERR_IN_USE;
+        goto out_plan;
+    }
     if (!session) {
         status = NV_ERR_OBJECT_NOT_FOUND;
         goto out_plan;
@@ -17167,6 +17183,10 @@ static NV_STATUS uvm_api_moe_static_alias_rebind(
     mutex_lock(&g_uvm_moe_slot_plan_lock);
     plan_locked = true;
     session = uvm_moe_static_alias_find_locked(va_space, params->session_id);
+    if (session && session->ownership) {
+        status = NV_ERR_IN_USE;
+        goto out;
+    }
     if (!session) {
         status = NV_ERR_OBJECT_NOT_FOUND;
         goto out;
@@ -17798,6 +17818,10 @@ static NV_STATUS uvm_api_moe_static_alias_resume(
 
     mutex_lock(&g_uvm_moe_slot_plan_lock);
     session = uvm_moe_static_alias_find_locked(va_space, params->session_id);
+    if (session && session->ownership) {
+        status = NV_ERR_IN_USE;
+        goto out_plan;
+    }
     if (!session) {
         status = NV_ERR_OBJECT_NOT_FOUND;
         goto out_plan;
@@ -18038,6 +18062,10 @@ static NV_STATUS uvm_api_moe_static_alias_quiesced_remove(
     mutex_lock(&g_uvm_moe_slot_plan_lock);
     plan_locked = true;
     session = uvm_moe_static_alias_find_locked(va_space, params->session_id);
+    if (session && session->ownership) {
+        status = NV_ERR_IN_USE;
+        goto out;
+    }
     if (!session) {
         status = NV_ERR_OBJECT_NOT_FOUND;
         goto out;
@@ -18320,6 +18348,8 @@ static void uvm_moe_static_alias_deactivate_pool_records(
     }
 }
 
+#include "uvm_moe_ownership.inc"
+
 static NV_STATUS uvm_api_moe_static_alias_destroy(UVM_MOE_STATIC_ALIAS_DESTROY_PARAMS *params,
                                                   struct file *filp)
 {
@@ -18385,6 +18415,15 @@ static NV_STATUS uvm_api_moe_static_alias_destroy(UVM_MOE_STATIC_ALIAS_DESTROY_P
     mm = uvm_va_space_mm_or_current_retain_lock(va_space);
     uvm_va_space_down_write(va_space);
     mutex_lock(&g_uvm_moe_slot_pool_lock);
+
+    if (session->ownership) {
+        first_error = ownership_restore_aliases(session, gpu);
+        if (first_error != NV_OK) {
+            session->poisoned = NV_TRUE;
+            params->poisoned = 1;
+            goto out_locked;
+        }
+    }
 
     first_error = uvm_moe_static_alias_dual_discard_locked(session,
                                                             va_space,
@@ -18999,6 +19038,8 @@ static long uvm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_MOE_SLOT_PLAN_EXECUTE_FENCED,     uvm_api_moe_slot_plan_execute_fenced);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_MOE_SLOT_PLAN_DESTROY,            uvm_api_moe_slot_plan_destroy);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_MOE_SLOT_SESSION_ABORT,           uvm_api_moe_slot_session_abort);
+        UVM_ROUTE_CMD_ALLOC_INIT_CHECK(UVM_PACK_PHYSICAL_OWNERSHIP,         uvm_api_pack_physical_ownership);
+        UVM_ROUTE_CMD_ALLOC_INIT_CHECK(UVM_TRANSFER_PHYSICAL_OWNERSHIP,     uvm_api_transfer_physical_ownership);
         UVM_ROUTE_CMD_ALLOC_INIT_CHECK(UVM_MOE_STATIC_ALIAS_MAP,             uvm_api_moe_static_alias_map);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_MOE_STATIC_ALIAS_SEAL,            uvm_api_moe_static_alias_seal);
         UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_MOE_STATIC_ALIAS_DESTROY,         uvm_api_moe_static_alias_destroy);

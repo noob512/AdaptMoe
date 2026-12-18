@@ -1703,6 +1703,49 @@ typedef struct
     NV_STATUS rmStatus;                               // OUT
 } UVM_MOE_STATIC_ALIAS_REBIND_PARAMS;
 
+// Sealed, paired 64 KiB aliases. Bits index the expanded (upload, consumer)
+// pairs in ascending upload VA order. Userspace must exclude launches and drain all streams.
+#define UVM_TRANSFER_PHYSICAL_OWNERSHIP UVM_IOCTL_BASE(105)
+#define UVM_OWNERSHIP_PREPARE 1U
+#define UVM_OWNERSHIP_MOVE 2U
+#define UVM_OWNERSHIP_QUERY 3U
+#define UVM_OWNERSHIP_MAX_PAGES 4096U
+#define UVM_OWNERSHIP_KV 0U
+#define UVM_OWNERSHIP_EXPERT 1U
+#define UVM_OWNERSHIP_QUIESCED 1U
+#define UVM_OWNERSHIP_TEST_ABORT 2U
+
+typedef struct
+{
+    NvU32 version;
+    NvU32 struct_size;
+    NvU64 session_id NV_ALIGN_BYTES(8);
+    NvU64 generation NV_ALIGN_BYTES(8); // IN expected; OUT committed
+    NvU32 operation;
+    NvU32 flags;
+    NvU32 old_owner;
+    NvU32 new_owner;
+    NvU64 pages[UVM_OWNERSHIP_MAX_PAGES / 64] NV_ALIGN_BYTES(8); // IN delta; OUT expert set
+    NvU64 wall_ns NV_ALIGN_BYTES(8);
+    NvU32 page_count;
+    NvU32 changed;
+    NvU32 tlb_batches;
+    NvU32 rolled_back;
+    NvU32 poisoned;
+    NV_STATUS rmStatus;
+} UVM_TRANSFER_PHYSICAL_OWNERSHIP_PARAMS;
+
+// Complete pack/unpack transactions. The i-th selected KV page in ascending
+// VA order takes the i-th 64 KiB leaf of the contiguous consumer range.
+#define UVM_PACK_PHYSICAL_OWNERSHIP UVM_IOCTL_BASE(106)
+#define UVM_PACK_MAX_PAGES 81920U
+typedef struct
+{
+    UVM_TRANSFER_PHYSICAL_OWNERSHIP_PARAMS request; // pages unused, zero on input
+    NvU64 pages[UVM_PACK_MAX_PAGES / 64] NV_ALIGN_BYTES(8);
+    NV_STATUS rmStatus;
+} UVM_PACK_PHYSICAL_OWNERSHIP_PARAMS;
+
 // Remove complete backing identities from a sealed, non-parked static-alias
 // session at a userspace-certified scheduler quiescence point. Every active
 // upload and consumer alias belonging to each named backing identity must be

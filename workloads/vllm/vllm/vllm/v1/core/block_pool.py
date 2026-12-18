@@ -603,8 +603,8 @@ class BlockPool:
         policy = self.uvm_kv_runtime_policy
         if policy is not None and policy.dynamic_pool_active():
             raise RuntimeError("shared HBM requires an exclusive capacity controller")
-        if self._shared_offline or self.offline_block_queue.num_free_blocks:
-            raise RuntimeError("KV pool already partitioned")
+        if len(self._shared_offline) != self.offline_block_queue.num_free_blocks:
+            raise RuntimeError("unexpected offline KV queue")
         offline = frozenset(offline)
         ids = sorted(offline)
         if ids and (ids[0] <= 0 or ids[-1] >= self.num_gpu_blocks):
@@ -629,7 +629,8 @@ class BlockPool:
         # All inputs have been validated. Unlink and append in a single
         # pass, leaving the LRU order of both source queues untouched.
         dest = self.offline_block_queue
-        last = dest.fake_free_list_head
+        last = dest.fake_free_list_tail.prev_free_block
+        assert last is not None
         for b in blocks:
             prev, nxt = b.prev_free_block, b.next_free_block
             assert prev is not None and nxt is not None
@@ -641,23 +642,33 @@ class BlockPool:
             last = b
         last.next_free_block = dest.fake_free_list_tail
         dest.fake_free_list_tail.prev_free_block = last
-        dest.num_free_blocks = len(blocks)
+        dest.num_free_blocks += len(blocks)
         self.free_block_queue.num_free_blocks -= len(blocks) - backup
         self.backup_block_queue.num_free_blocks -= backup
-        self._shared_offline = offline
+        self._shared_offline |= offline
 
-    def publish_shared_hbm(self) -> None:
+    def publish_shared_hbm(self, ids: frozenset[int] | None = None) -> None:
         """Called only after all layers have regained KV access."""
         src = self.offline_block_queue
-        count = len(self._shared_offline)
-        if src.num_free_blocks != count:
+        ids = self._shared_offline if ids is None else frozenset(ids)
+        count = len(ids)
+        if not ids <= self._shared_offline or src.num_free_blocks != len(self._shared_offline):
             raise RuntimeError("retired shared KV count changed")
         if not count:
             return
-        for i in self._shared_offline:
+        for i in ids:
             b = self.blocks[i]
             if b.ref_cnt or b.free_queue_kind != "offline":
                 raise RuntimeError("retired shared KV was reused")
+        if count < src.num_free_blocks:
+            # Restore just the removed groups, leaving older groups isolated.
+            blocks = [self.blocks[i] for i in sorted(ids)]
+            for b in blocks:
+                src.remove(b)
+                b.free_queue_kind = "gpu"
+            self.free_block_queue.prepend_n(blocks)
+            self._shared_offline -= ids
+            return
         # The offline queue already has the publication order. Splice it
         # before the GPU queue in constant time after validating all IDs.
         head = self.free_block_queue.fake_free_list_head
@@ -665,7 +676,7 @@ class BlockPool:
         last = src.fake_free_list_tail.prev_free_block
         after = head.next_free_block
         assert first is not None and last is not None and after is not None
-        for i in self._shared_offline:
+        for i in ids:
             self.blocks[i].free_queue_kind = "gpu"
         head.next_free_block = first
         first.prev_free_block = head

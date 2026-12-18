@@ -7,6 +7,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 
+K1, K2, K3, K4 = 2155, 4313, 6471, 8629
+TIERS = (K1, K2, K3, K4)
+
+
 @dataclass(frozen=True)
 class Reclaim:
     offline: frozenset[int]
@@ -25,6 +29,7 @@ def plan_reclaim(
     layers: int,
     expert_pages: int,
     max_restore: int,
+    owned_pages: int = 0,
 ) -> Reclaim:
     """Retire long free runs first. Reserve every leaf touched by a kept ID."""
     if (
@@ -37,11 +42,14 @@ def plan_reclaim(
         or pool.num_gpu_blocks * block_bytes > layer_pages * page_bytes
     ):
         raise ValueError("invalid KV target or arena")
-    if pool.offline_block_queue.num_free_blocks:
-        raise RuntimeError("expand before replanning")
+    previous = pool._shared_offline
+    if pool.offline_block_queue.num_free_blocks != len(previous):
+        raise RuntimeError("unexpected offline blocks")
     # Keep runs as (length, exclusive end), preserving the original
     # longest-first, higher-ID-first tie break without a tuple per free ID.
-    remaining = pool.num_gpu_blocks - 1 - target
+    remaining = pool.num_gpu_blocks - 1 - target - len(previous)
+    if remaining < 0:
+        raise ValueError("cannot grow with a reclaim plan")
     runs = []
     length = 0
     for block in pool.blocks:
@@ -76,10 +84,20 @@ def plan_reclaim(
             safe |= (1 << hi) - (1 << lo)
     if remaining:
         raise BufferError("live requests exceed target")
-    available = safe.bit_count() * layers
-    experts = min(max_restore, available // expert_pages)
-    # Select complete experts across the global pool, including layer slack.
+    if previous:
+        # Adjacent groups may share boundary leaves. A newly safe leaf
+        # belongs to the newest group and is returned before its older peer.
+        safe = (1 << layer_pages) - 1
+        for i in set(range(pool.num_gpu_blocks)).difference(previous, retired):
+            lo = i * block_bytes // page_bytes
+            hi = ((i + 1) * block_bytes + page_bytes - 1) // page_bytes
+            safe &= ~(((1 << (hi - lo)) - 1) << lo)
     mask = sum(safe << (k * layer_pages) for k in range(layers))
+    if owned_pages & ~mask:
+        raise RuntimeError("a retained KV ID overlaps expert pages")
+    mask &= ~owned_pages
+    available = mask.bit_count()
+    experts = min(max_restore, available // expert_pages)
     drop = available - experts * expert_pages
     if experts == 0:
         mask = 0

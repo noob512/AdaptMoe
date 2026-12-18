@@ -52,6 +52,9 @@ logger = init_logger(__name__)
 
 
 class Scheduler(SchedulerInterface):
+    # Bound only by a local, synchronous SharedHBMRuntime after initialization.
+    shared_hbm_controller = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -62,6 +65,9 @@ class Scheduler(SchedulerInterface):
         include_finished_set: bool = False,
         log_stats: bool = False,
     ) -> None:
+        from vllm.v1.core.shared_hbm import allocator
+
+        self.shared_hbm_runtime = getattr(allocator.get(), "__self__", None)
         self.vllm_config = vllm_config
         self.scheduler_config = vllm_config.scheduler_config
         self.cache_config = vllm_config.cache_config
@@ -376,6 +382,9 @@ class Scheduler(SchedulerInterface):
         # num_tokens_with_spec. This is general enough to cover
         # chunked prefills, prefix caching, speculative decoding,
         # and the "jump decoding" optimization in the future.
+
+        if self.shared_hbm_controller is not None:
+            self.shared_hbm_controller.before_schedule(self)
 
         uvm_phase_epoch = self._prepare_uvm_phase_epoch()
         scheduled_new_reqs: list[Request] = []

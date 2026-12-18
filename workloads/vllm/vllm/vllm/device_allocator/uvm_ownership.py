@@ -73,7 +73,7 @@ class Pack:
         self.sid, self.n, self.gen, self.mask = sid, n, 0, 0
         self.send(PREPARE)
 
-    def send(self, op, mask=0, *, profile=False):
+    def send(self, op, mask=0, *, profile=False, test_abort=False):
         if mask < 0 or mask >> self.n:
             raise ValueError("invalid pages")
         p = Packed()
@@ -83,8 +83,10 @@ class Pack:
         r.session = self.sid
         r.generation = self.gen
         r.operation = op
-        r.flags = 1 | (4 if profile else 0)  # QUIESCED, optional PACK_PROFILE
-        r.old = int(bool(self.mask))
+        if op == MOVE and (not mask or mask & self.mask not in (0, mask)):
+            raise ValueError("MOVE requires a non-empty, single-owner delta")
+        r.flags = 1 | (4 if profile else 0) | (2 if test_abort else 0)
+        r.old = int(bool(mask & self.mask))
         r.new = 1 - r.old
         ct.memmove(p.mask, mask.to_bytes(LIMIT // 8, "little"), LIMIT // 8)
         with sa._static_alias_lock:

@@ -17,9 +17,8 @@ from vllm.device_allocator.uvm_ownership import (
     arena,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts_impl
-from vllm.v1.core.shared_hbm import plan_reclaim
+from vllm.v1.core.shared_hbm import K1, K4, TIERS, Reclaim, plan_reclaim
 
-K1, K4 = 2155, 8629
 BLOCK = 18432
 EXPERT = 264
 BF = torch.bfloat16
@@ -37,7 +36,57 @@ def host_device_pointer(t):
     return ptr.value
 
 
+class _LayerRestore:
+    """Single producer. Publish complete layers only at a forward boundary."""
+
+    def __init__(self, rows, batch_layers):
+        self.rows = rows
+        self.batch_layers = batch_layers
+        self.stream = torch.cuda.Stream(device=0)
+        self.event = torch.cuda.Event()
+        self.stop = self.begin = self.end = 0
+        self.batches = 0
+
+    def start(self):
+        self.work = [row for row in self.rows if row.pending > row.restored]
+        self.stop = len(self.work)
+        self.begin = self.end = self.batches = 0
+        self._enqueue()
+
+    def _enqueue(self):
+        if self.begin >= self.stop:
+            return
+        self.end = min(self.begin + self.batch_layers, self.stop)
+        with torch.cuda.stream(self.stream):
+            for i in range(self.begin, self.end):
+                self.work[i].restore_weights()
+            self.event.record(self.stream)
+        self.batches += 1
+
+    def advance(self, copy):
+        if self.begin == self.end:
+            return
+        if copy:
+            # Join just the outstanding writes. The normal Copy path handles
+            # the unsubmitted suffix on this same serving stream.
+            torch.cuda.current_stream(0).wait_event(self.event)
+        elif not self.event.query():
+            return
+        for i in range(self.begin, self.end):
+            row = self.work[i]
+            row.restored = row.pending
+        self.begin = self.end
+        if not copy:
+            self._enqueue()
+
+    def drain(self):
+        # Never let a DMA outlive the packed VA, including on exceptions.
+        self.stream.synchronize()
+
+
 class Layer:
+    recovery = None
+
     def __init__(self, mlp, cold):
         e = mlp.experts
         a, b = e.w13_weight, e.w2_weight
@@ -71,46 +120,73 @@ class Layer:
         self.restored = 0
         self.pending = 0
 
-    def tables(self, scratch, permanent):
-        self.dest = permanent
-        self.pending = len(permanent)
-        self.restored = 0
+    def tables(self, scratch, spans):
+        # Spans are ordered warmest first. Each span holds a contiguous
+        # cold-list slice in ascending order, suitable for one H2D.
         self.scratch = scratch
+        self.spans = spans
+        self.pending = sum(len(t) for t in spans)
+        self.restored = min(self.restored, self.pending)
+        self._tables = getattr(self, "_tables", {})
         self.tables_by_mode = {}
-        for n in {0, self.pending}:
+        slots = []
+        for span in spans:
+            slots.extend(span.data_ptr() + i * WIDTH * 2
+                         for i in reversed(range(len(span))))
+        for n in {self.restored, self.pending}:
             for copy in (False, True):
-                table = [[0] * 64 for _ in range(2)]
-                for j, i in enumerate(self.hot):
-                    for w in range(2):
-                        table[w][i] = (
-                            self.views[w].data_ptr()
-                            + j * (GATE if w == 0 else WIDTH - GATE) * 2
-                        )
-                for j, i in enumerate(self.cold):
-                    split = len(self.cold) - n
-                    if j >= split:
-                        base = permanent.data_ptr() + (j - split) * WIDTH * 2
-                    else:
-                        base = (
-                            scratch.data_ptr() if copy else self.uva
-                        ) + j * WIDTH * 2
-                    table[0][i] = base
-                    table[1][i] = base + GATE * 2
-                self.tables_by_mode[n, copy] = tuple(
-                    torch.tensor(x, dtype=torch.int64, device="cuda") for x in table
+                key = (tuple(slots[:n]), copy)
+                if key not in self._tables:
+                    self._tables[key] = self._build_table(slots[:n], copy)
+                self.tables_by_mode[n, copy] = self._tables[key]
+
+    def _build_table(self, slots, copy):
+        table = [[0] * 64 for _ in range(2)]
+        for j, i in enumerate(self.hot):
+            for w in range(2):
+                table[w][i] = (
+                    self.views[w].data_ptr()
+                    + j * (GATE if w == 0 else WIDTH - GATE) * 2
                 )
+        for j, i in enumerate(self.cold):
+            rank = len(self.cold) - j - 1
+            if rank < len(slots):
+                base = slots[rank]
+            else:
+                base = (self.scratch.data_ptr() if copy else self.uva) + j * WIDTH * 2
+            table[0][i] = base
+            table[1][i] = base + GATE * 2
+        return tuple(torch.tensor(x, dtype=torch.int64, device="cuda") for x in table)
+
+    @property
+    def dest(self):
+        """Compatibility view for the original single-group configuration."""
+        if len(self.spans) > 1:
+            raise ValueError("multiple destinations: use spans")
+        return self.spans[0] if self.spans else self.scratch[:0]
+
+    def restore_weights(self):
+        offset = 0
+        for dest in self.spans:
+            end = offset + len(dest)
+            missing = end - max(offset, self.restored)
+            if missing > 0:
+                start = len(self.host) - end
+                dest[:missing].copy_(self.host[start:start + missing], non_blocking=True)
+            offset = end
 
     def forward(self, hidden_states):
         x = hidden_states.view(-1, 2048)
         mlp = self.mlp
         copy = x.shape[0] >= 256
-        # The next Copy writes the warmer suffix straight to the packed VA.
-        # All copies and consumers are ordered on the serving stream.
+        # Only the first layer advances background work, once per forward.
+        if self.recovery is not None:
+            self.recovery.advance(copy)
         if copy:
             cut = len(self.cold) - self.pending
             self.scratch[:cut].copy_(self.host[:cut], non_blocking=True)
             if self.pending != self.restored:
-                self.dest.copy_(self.host[cut:], non_blocking=True)
+                self.restore_weights()
                 self.restored = self.pending
         logits, _ = mlp.gate(x)
         weights, ids, _ = mlp.experts.select_experts(
@@ -133,14 +209,31 @@ class SharedHBMRuntime(ExitStack):
 
     Pass 26 lists of logical expert IDs, coldest first. During engine
     construction use shared_allocator(runtime.allocate) from v1.core.shared_hbm.
-    Reserve (K4 + 1) * BLOCK * 27 bytes for KV with a token block size of 16.
-    Call resize(pool, K1 or K4) only between completed scheduler steps.
+    Reserve (runtime.upper + 1) * BLOCK * 27 bytes for KV with a token block size of 16.
+    Use enable_online(core) once or resize manually between scheduler steps.
     Shut down the engine before leaving the runtime context.
     """
 
-    def __init__(self, cold_order, *, layer_mib=152, budget_mib=25400, cold=None):
+    def __init__(
+        self, cold_order, *, upper=K4, layer_mib=None, budget_mib=25400, cold=None,
+        restore_mode="async", restore_batch_layers=4,
+    ):
         super().__init__()
+        if restore_mode not in ("copy", "sync", "async"):
+            raise ValueError("restore_mode must be copy, sync or async")
+        if type(restore_batch_layers) is not int or not 1 <= restore_batch_layers <= LAYERS:
+            raise ValueError("restore_batch_layers must be in [1, 26]")
+        self.restore_mode = restore_mode
+        self.restore_batch_layers = restore_batch_layers
+        self._recovery = None
         self.rows = []
+        if type(upper) is not int or upper not in TIERS[1:]:
+            raise ValueError("expected K2, K3 or K4 upper capacity")
+        self.upper = upper
+        unit = 2 << 20
+        minimum_mib = ((upper + 1) * BLOCK + unit - 1) // unit * 2
+        if layer_mib is None:
+            layer_mib = minimum_mib
         self.stride = int(layer_mib) * 16
         # Account for the shared pool, retained experts and one scratch layer.
         # Non-routed weights, dense KV, allocator overhead and workspace are separate.
@@ -152,7 +245,7 @@ class SharedHBMRuntime(ExitStack):
         if self.offload < minimum:
             raise MemoryError("cold plan exceeds shared budget")
         if not (
-            152 * 16 <= self.stride <= 196 * 16
+            minimum_mib * 16 <= self.stride <= 196 * 16
             and self.stride % 32 == 0
             and 1 <= self.offload <= 24
         ):
@@ -163,12 +256,20 @@ class SharedHBMRuntime(ExitStack):
             for row in self.cold_order
         ):
             raise ValueError("expected distinct calibrated expert IDs for every layer")
-        self.small = False
-        self.cache = {}
+        self.tiers = TIERS[:TIERS.index(upper) + 1]
+        self.groups: list[Reclaim] = []
+
+    @property
+    def capacity(self):
+        return self.tiers[-1 - len(self.groups)]
+
+    @property
+    def small(self):
+        return self.capacity == K1
 
     def allocate(self, runner, config):
         rows = runner.get_model().model.layers
-        if len(rows) != LAYERS + 1 or self.rows or config.num_blocks != K4 + 1:
+        if len(rows) != LAYERS + 1 or self.rows or config.num_blocks != self.upper + 1:
             raise ValueError("unexpected model, cache capacity or repeated allocation")
         order = self.cold_order
         for i in range(26):
@@ -182,11 +283,11 @@ class SharedHBMRuntime(ExitStack):
         self.scratch = torch.empty((self.offload, WIDTH), dtype=BF, device="cuda")
         self.owner, raw, exp = self.enter_context(arena(self.stride * LAYERS))
         self.exp = exp.view(BF)
-        self.setup(0)
+        self.setup()
         kv = raw.view(LAYERS, -1)
         out = {}
         for spec in config.kv_cache_tensors:
-            if len(spec.shared_by) != 1 or spec.size != (K4 + 1) * BLOCK:
+            if len(spec.shared_by) != 1 or spec.size != (self.upper + 1) * BLOCK:
                 raise ValueError("unsupported KV tensor geometry")
             key = spec.shared_by[0]
             i = int(re.search(r"layers\.(\d+)\.", key)[1])
@@ -198,68 +299,134 @@ class SharedHBMRuntime(ExitStack):
         assert len(out) == 27
         return out
 
-    def setup(self, total):
-        # Cache only stable address tables. Content readiness is reset per MOVE.
-        if total in self.cache:
-            for row, (tables, dest) in zip(self.rows, self.cache[total], strict=True):
-                row.tables_by_mode = tables
-                row.dest = dest
-                row.pending = len(dest)
-                row.restored = 0
-            return
-        pos = 0
-        for i, row in enumerate(self.rows):
-            n = total // LAYERS + int(i < total % LAYERS)
-            row.tables(self.scratch, self.exp[pos : pos + n * WIDTH].view(n, WIDTH))
-            pos += n * WIDTH
+    def setup(self):
+        # Split cumulative counts evenly. The previous slices remain at
+        # exactly the same addresses when appending/removing a group.
+        spans = [[] for _ in self.rows]
+        total = pos = 0
+        for group in self.groups:
+            for i in range(LAYERS):
+                n = ((total + group.experts + LAYERS - 1 - i) // LAYERS
+                     - (total + LAYERS - 1 - i) // LAYERS)
+                if n:
+                    spans[i].append(self.exp[pos:pos + n * WIDTH].view(n, WIDTH))
+                    pos += n * WIDTH
+            total += group.experts
         assert pos == total * WIDTH
-        self.cache[total] = [(row.tables_by_mode, row.dest) for row in self.rows]
+        for row, parts in zip(self.rows, spans, strict=True):
+            row.tables(self.scratch, parts)
 
-    def resize(self, pool, target):
+    def _start_restore(self):
+        if self.restore_mode == "sync":
+            for row in self.rows:
+                row.restore_weights()
+            torch.cuda.current_stream(0).synchronize()
+            for row in self.rows:
+                row.restored = row.pending
+        elif self.restore_mode == "async":
+            if self._recovery is None:
+                self._recovery = _LayerRestore(self.rows, self.restore_batch_layers)
+                # Registered after arena(), so cleanup drains before DESTROY.
+                self.callback(self._recovery.drain)
+            self._recovery.start()
+            self.rows[0].recovery = self._recovery
+
+    def enable_online(self, core, config=None):
+        """Attach once to this runtime's synchronous EngineCore before serving."""
+        from vllm.v1.core.shared_hbm_controller import SharedHBMController
+
+        if not self.rows or self.groups or self.owner.mask:
+            raise RuntimeError("attach after upper capacity initialization")
+        if getattr(self, "_online", None) is not None:
+            raise RuntimeError("runtime already controlled")
+        controller = SharedHBMController(core, self, config)
+        self._online = controller
+        return controller
+
+    def resize(self, pool, target, *, min_restore=0):
+        """Manual entry point. Online scheduling owns all moves after attachment."""
+        if getattr(self, "_online", None) is not None:
+            raise RuntimeError("online controller owns shared HBM")
+        # Manual requests may also walk multiple shrink steps. Each step
+        # is a complete transaction, as for individual controller decisions.
+        if target not in self.tiers:
+            raise ValueError("invalid capacity")
+        if target < self.capacity and self.tiers.index(self.capacity) - self.tiers.index(target) > 1:
+            if sum(bool(b.ref_cnt) for b in pool.blocks) > target:
+                raise BufferError("live requests exceed target")
+            moves = []
+            while self.capacity > target:
+                step = self.tiers[self.tiers.index(self.capacity) - 1]
+                result = self._resize(pool, step, min_restore=min_restore)
+                moves.append(result)
+                if "deferred" in result:
+                    break
+            return dict(target=target, capacity=self.capacity, moves=moves,
+                        experts=sum(g.experts for g in self.groups),
+                        transaction_ms=sum(m["transaction_ms"] for m in moves))
+        return self._resize(pool, target, min_restore=min_restore)
+
+    def _resize(self, pool, target, *, min_restore=0):
         start = perf_counter_ns()
-        # The scheduler excludes launches through publication. Pack.send
-        # drains device 0 under the session lock just before each MOVE.
-        if pool.num_gpu_blocks != K4 + 1 or target != (K4 if self.small else K1):
+        current = self.capacity
+        if (pool.num_gpu_blocks != self.upper + 1 or target not in self.tiers
+                or target == current or self.tiers.index(current) - self.tiers.index(target) > 1):
             raise ValueError("unexpected pool or transition")
+        if (self.owner.mask != sum(g.pages for g in self.groups)
+                or pool._shared_offline != frozenset().union(*(g.offline for g in self.groups))):
+            raise RuntimeError("ownership and block pool disagree")
         live = [b.block_id for b in pool.blocks if b.ref_cnt]
-        data = {"target": target, "live": len(live), "high": sum(i > K1 for i in live)}
-        if target == K1:
+        data = {"target": target, "live": len(live), "high": sum(i > target for i in live)}
+        shrink = target < current
+        if shrink:
             plan = plan_reclaim(
-                pool,
-                target,
-                block_bytes=BLOCK,
-                page_bytes=PAGE,
-                layer_pages=self.stride,
-                layers=LAYERS,
-                expert_pages=EXPERT,
-                max_restore=self.offload * LAYERS,
+                pool, target, block_bytes=BLOCK, page_bytes=PAGE,
+                layer_pages=self.stride, layers=LAYERS, expert_pages=EXPERT,
+                max_restore=self.offload * LAYERS - sum(g.experts for g in self.groups),
+                owned_pages=self.owner.mask,
             )
-            pool.isolate_shared_hbm(plan.offline)
             data.update(available=plan.available, experts=plan.experts)
-            try:
-                if plan.pages:
-                    data.update(self.owner.send(MOVE, plan.pages))
-                else:
-                    torch.cuda.synchronize(0)
-            except RolledBack:
-                # No consumer wrote data. Restore queue access only after
-                # confirming the old hardware mappings.
-                self.owner.send(QUERY)
-                pool.publish_shared_hbm()
-                raise
-            cached = plan.experts in self.cache
-            self.setup(plan.experts)
-            if not cached:
-                # Only first use builds fresh device address tables.
-                torch.cuda.synchronize(0)
+            if plan.experts < min_restore:
+                data["deferred"] = "insufficient_experts"
+                return data
+            delta, ids = plan.pages, plan.offline
+            pool.isolate_shared_hbm(ids)
         else:
-            if self.owner.mask:
-                data.update(self.owner.send(MOVE, self.owner.mask))
+            keep = self.tiers.index(self.upper) - self.tiers.index(target)
+            removed = self.groups[keep:]
+            delta = sum(g.pages for g in removed)
+            ids = frozenset().union(*(g.offline for g in removed))
+            data.update(released=sum(g.experts for g in removed))
+        try:
+            # The device fence in send also finishes the outstanding H2D.
+            if delta:
+                data.update(self.owner.send(MOVE, delta))
             else:
                 torch.cuda.synchronize(0)
-            self.setup(0)
-            pool.publish_shared_hbm()
-        self.small = not self.small
+        except RolledBack:
+            self.owner.send(QUERY)
+            if shrink:
+                pool.publish_shared_hbm(ids)
+            raise
+
+        if self._recovery is not None:
+            self.rows[0].recovery = None
+            # Only publish previously submitted work. No new DMA may
+            # launch against the old layout after the ownership commit.
+            self._recovery.advance(True)
+        if shrink:
+            self.groups.append(plan)
+        else:
+            del self.groups[keep:]
+        self.setup()
+        if not shrink:
+            pool.publish_shared_hbm(ids)
+        data.update(restore_mode=self.restore_mode, changed_pages=delta.bit_count(),
+                    total_experts=sum(g.experts for g in self.groups))
+        if self.restore_mode != "copy" and any(r.pending > r.restored for r in self.rows):
+            restore_start = perf_counter_ns()
+            self._start_restore()
+            data["restore_start_ms"] = (perf_counter_ns() - restore_start) / 1e6
         data["transaction_ms"] = (perf_counter_ns() - start) / 1e6
-        assert pool.get_num_free_blocks() + len(live) == target
+        assert pool.get_num_free_blocks() + len(live) == self.capacity == target
         return data

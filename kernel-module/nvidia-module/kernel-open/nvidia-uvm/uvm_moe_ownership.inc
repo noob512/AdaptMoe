@@ -35,6 +35,8 @@ struct uvm_moe_ownership
     NvU64 expert_base;
     DECLARE_BITMAP(expert, UVM_PACK_MAX_PAGES);
     NvU32 indices[UVM_PACK_MAX_PAGES];
+    // Inverse of pages[].va[EXPERT], including the unmapped suffix.
+    NvU32 by_slot[UVM_PACK_MAX_PAGES];
     ownership_page_t pages[];
 };
 
@@ -124,6 +126,7 @@ static NV_STATUS ownership_prepare(uvm_moe_static_alias_session_t *session,
     if (pack) {
         // Require the entire destination range to be sealed and exclusive.
         for (i = 0; i < o->count; ++i) {
+            o->by_slot[i] = i;
             if (o->pages[i].va[1] != o->expert_base + (NvU64)i * OWN_GRAN) {
                 uvm_kvfree(o);
                 return NV_ERR_INVALID_ARGUMENT;
@@ -138,9 +141,9 @@ invalid:
     return NV_ERR_INVALID_ARGUMENT;
 }
 
-// Both selections in a packed MOVE are sorted. Merge the two streams
-// so even a block shared by both reservations is counted just once.
-static void ownership_counts(struct uvm_moe_ownership *o, ownership_profile_t *profile)
+// Source indices are sorted by KV VA. The expert side covers exactly
+// one contiguous interval, even when popping several groups at once.
+static void ownership_counts(struct uvm_moe_ownership *o, ownership_profile_t *profile, NvU32 first)
 {
     NvU32 pos[2] = {0, 0};
     NvU64 last = NV_U64_MAX;
@@ -148,7 +151,7 @@ static void ownership_counts(struct uvm_moe_ownership *o, ownership_profile_t *p
 
     while (pos[0] < o->selected || pos[1] < o->selected) {
         NvU64 a = pos[0] < o->selected ? o->pages[o->indices[pos[0]]].va[0] : NV_U64_MAX;
-        NvU64 b = pos[1] < o->selected ? o->pages[o->indices[pos[1]]].va[1] : NV_U64_MAX;
+        NvU64 b = pos[1] < o->selected ? o->expert_base + (NvU64)(first + pos[1]) * OWN_GRAN : NV_U64_MAX;
         NvU32 side = b < a;
         NvU32 i = pos[side]++;
         NvU64 va = min(a, b);
@@ -157,7 +160,7 @@ static void ownership_counts(struct uvm_moe_ownership *o, ownership_profile_t *p
         if (base != last)
             ++profile->va_blocks;
         last = base;
-        if (!i || o->pages[o->indices[i - 1]].va[side] + OWN_GRAN != va) {
+        if (!i || (!side && o->pages[o->indices[i - 1]].va[0] + OWN_GRAN != va)) {
             ++profile->va_runs;
             ++profile->pte_runs;
         }
@@ -477,14 +480,23 @@ done:
     return status;
 }
 
-// Only called when every consumer leaf is unmapped. Keep a bijection over
-// inactive leaves too, so QUERY can audit both aliases and DESTROY can undo it.
-static void ownership_permute(struct uvm_moe_ownership *o, const unsigned long *mask)
+// Only swap unmapped destinations. The live prefix is immutable. Even
+// a failed append leaves a bijection over the inactive suffix, so rollback
+// requires no additional GPU operations or allocation.
+static void ownership_append(struct uvm_moe_ownership *o, NvU32 first)
 {
-    NvU32 i, selected = 0, rest = o->selected;
-    for (i = 0; i < o->count; ++i) {
-        NvU32 dst = !mask ? i : (test_bit(i, mask) ? selected++ : rest++);
-        o->pages[i].va[1] = o->expert_base + (NvU64)dst * OWN_GRAN;
+    NvU32 i;
+
+    for (i = 0; i < o->selected; ++i) {
+        NvU32 page = o->indices[i];
+        NvU32 slot = first + i;
+        NvU32 peer = o->by_slot[slot];
+        NvU32 prev = (o->pages[page].va[1] - o->expert_base) / OWN_GRAN;
+
+        o->pages[peer].va[1] = o->pages[page].va[1];
+        o->pages[page].va[1] = o->expert_base + (NvU64)slot * OWN_GRAN;
+        o->by_slot[prev] = peer;
+        o->by_slot[slot] = page;
     }
 }
 
@@ -497,8 +509,12 @@ static NV_STATUS ownership_restore_aliases(uvm_moe_static_alias_session_t *sessi
 
     if (!gvs || uvm_gpu_va_space_state(gvs) != UVM_GPU_VA_SPACE_STATE_ACTIVE)
         return NV_ERR_INVALID_DEVICE;
-    if (o->packed_mode)
-        ownership_permute(o, NULL);
+    if (o->packed_mode) {
+        for (i = 0; i < o->count; ++i) {
+            o->pages[i].va[1] = o->expert_base + (NvU64)i * OWN_GRAN;
+            o->by_slot[i] = i;
+        }
+    }
     o->selected = o->count;
     for (i = 0; i < o->count; ++i)
         o->indices[i] = i;
@@ -532,6 +548,7 @@ static NV_STATUS ownership_transfer(ownership_request_t *p, struct file *filp,
     NV_STATUS status = NV_ERR_INVALID_ARGUMENT;
     NV_STATUS rollback;
     bool prepare = p->operation == UVM_OWNERSHIP_PREPARE;
+    NvU32 first = 0;
     NvU32 limit = pack ? UVM_PACK_MAX_PAGES : UVM_OWNERSHIP_MAX_PAGES;
 
     BUILD_BUG_ON(sizeof(*p) != 584);
@@ -607,22 +624,30 @@ static NV_STATUS ownership_transfer(ownership_request_t *p, struct file *filp,
     if (!o->selected)
         goto out;
     if (pack && !prepare) {
+        first = bitmap_weight(o->expert, o->count);
         if (p->old_owner == UVM_OWNERSHIP_KV) {
-            if (!bitmap_empty(o->expert, o->count))
+            if (o->selected > o->count - first)
                 goto out;
             OWN_ADD(profile, bitmap_ns, t);
             t = OWN_START(profile);
-            ownership_permute(o, delta);
+            ownership_append(o, first);
             OWN_ADD(profile, permute_ns, t);
             t = OWN_START(profile);
         }
-        else if (!bitmap_equal(o->expert, delta, o->count)) {
-            goto out;
+        else {
+            if (o->selected > first)
+                goto out;
+            first -= o->selected;
+            // No holes in the live expert VA. Check before any PTE write.
+            for (i = first; i < first + o->selected; ++i) {
+                if (!test_bit(o->by_slot[i], delta))
+                    goto out;
+            }
         }
     }
     OWN_ADD(profile, bitmap_ns, t);
     if (profile && !prepare)
-        ownership_counts(o, profile);
+        ownership_counts(o, profile, first);
     t = OWN_START(profile);
     status = ownership_resolve(session, gpu, tree, profile);
     if (profile)

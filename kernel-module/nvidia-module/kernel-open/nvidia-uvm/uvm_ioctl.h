@@ -1735,8 +1735,8 @@ typedef struct
     NV_STATUS rmStatus;
 } UVM_TRANSFER_PHYSICAL_OWNERSHIP_PARAMS;
 
-// Complete pack/unpack transactions. The i-th selected KV page in ascending
-// VA order takes the i-th 64 KiB leaf of the contiguous consumer range.
+// MOVE from KV appends the delta in ascending KV order. MOVE from
+// EXPERT requires the exact page set of a packed VA suffix.
 #define UVM_PACK_PHYSICAL_OWNERSHIP UVM_IOCTL_BASE(106)
 #define UVM_PACK_MAX_PAGES 81920U
 // Opt-in ioctl 106 only. Input request.pages must still be zero. MOVE
